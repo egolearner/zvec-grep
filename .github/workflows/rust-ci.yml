@@ -321,7 +321,7 @@ jobs:
         if: ${{ !matrix.cuda || runner.os != 'Linux' }}
         shell: python
         run: |
-          import os, pathlib, subprocess
+          import json, os, pathlib, shutil, subprocess, sys
           pathlib.Path("target").mkdir(exist_ok=True)
           # Keep targets/features/profile identical to nextest; this JSON also
           # identifies the active model tests and plugins for no-build GPU checks.
@@ -329,8 +329,23 @@ jobs:
           if os.environ["CUDA_VERIFY"] == "true":
               command += ["--features", "zg/cuda"]
           # Direct file output also avoids PowerShell 5's UTF-16 redirection.
-          with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
-              subprocess.run(command, stdout=output, check=True)
+          messages = pathlib.Path("target/ci-tests.json")
+          print(f"Free disk before build: {shutil.disk_usage('.').free / 2**30:.2f} GiB", flush=True)
+          with messages.open("w", encoding="utf-8") as output:
+              result = subprocess.run(command, stdout=output)
+          print(f"Free disk after build: {shutil.disk_usage('.').free / 2**30:.2f} GiB", flush=True)
+          if result.returncode:
+              with messages.open(encoding="utf-8", errors="replace") as records:
+                  for line in records:
+                      try:
+                          record = json.loads(line)
+                      except ValueError:
+                          print(line, file=sys.stderr)
+                          continue
+                      message = record.get("message", {})
+                      if record.get("reason") == "compiler-message" and message.get("level") == "error":
+                          print(message.get("rendered") or message.get("message"), file=sys.stderr)
+              raise SystemExit(result.returncode)
       - name: Verify real PDF and PP-S with the compiled CLI
         if: ${{ !matrix.cuda }}
         timeout-minutes: 10
