@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   push:
-    branches: [main, dev/rust]
+    branches: [main, dev/rust, diagnose/windows-model2vec-ci]
     paths:
       - "rust/**"
       - ".github/workflows/rust-ci.yml"
@@ -78,6 +78,8 @@ jobs:
         run: |
           import json, os, subprocess
           selected = os.environ["TEST_PLATFORM"] if os.environ["MANUAL_RUN"] == "true" else "all"
+          if os.environ["GITHUB_REF"] == "refs/heads/diagnose/windows-model2vec-ci" and os.environ["GITHUB_EVENT_NAME"] == "push":
+              selected = "windows"
           cuda = os.environ["MANUAL_RUN"] == "true" and os.environ["CUDA_VERIFY"] == "true"
           assert selected in ("all", "linux", "windows"), f"Invalid test platform: {selected}"
           platforms = [
