@@ -125,6 +125,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Exclude CI directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA, $env:APPDATA) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+          } catch {
+            Write-Host "Skipping Windows Defender exclusion: $_"
+          }
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
@@ -154,6 +164,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Exclude CI directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA, $env:APPDATA) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+          } catch {
+            Write-Host "Skipping Windows Defender exclusion: $_"
+          }
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node }}
@@ -176,6 +196,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Exclude CI directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA, $env:APPDATA) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+          } catch {
+            Write-Host "Skipping Windows Defender exclusion: $_"
+          }
       - uses: actions/setup-node@v6
         with:
           node-version: 24
