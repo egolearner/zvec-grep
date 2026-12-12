@@ -80,3 +80,9 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
+
+# Optimize external crates in dev/test builds while keeping workspace crates fast
+# to recompile with line tables intact; rust-cache reuses compiled dependencies.
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
