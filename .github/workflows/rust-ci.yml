@@ -117,7 +117,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          prefix-key: rust-ci-v6-quality
+          prefix-key: rust-ci-v7-quality
           workspaces: rust -> target
           cache-directories: |
             ~/.cargo/llama-cpp-sources/
@@ -200,6 +200,20 @@ jobs:
           } catch {
             Write-Host "Skipping Windows Defender exclusion: $_"
           }
+      - name: Use lld-link for faster Windows test linking
+        if: ${{ runner.os == 'Windows' && !matrix.cuda }}
+        shell: pwsh
+        run: |
+          $lld = (Get-Command lld-link.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+          if (-not $lld -and (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+            $lld = "C:\Program Files\LLVM\bin\lld-link.exe"
+          }
+          if ($lld) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$lld" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using Windows linker: $lld"
+          } else {
+            Write-Host "lld-link.exe not found; using default MSVC link.exe"
+          }
       - name: Configure the model cache and prebuilt CUDA build limits
         shell: python
         run: |
@@ -227,7 +241,7 @@ jobs:
         if: ${{ !matrix.cuda }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
         with:
-          prefix-key: rust-ci-v6-test
+          prefix-key: rust-ci-v7-test
           workspaces: rust -> target
           cache-directories: |
             ${{ runner.os == 'Windows' && env.CARGO_HOME || '~/.cargo' }}/llama-cpp-sources/
@@ -414,6 +428,10 @@ jobs:
                   "--binaries-metadata", "target/ci-binaries.json",
                   "--no-fail-fast",
               ]
+              if os.name == "nt":
+                  # Windows tests spend most wall time waiting on SQLite FlushFileBuffers
+                  # and NTFS I/O; 2x core count overlaps disk waits on 16 GiB runners.
+                  command += ["--test-threads=8"]
           environment = dict(os.environ)
           ramdisk = None
           if sys.platform == "darwin":
@@ -983,7 +1001,7 @@ jobs:
 
   retrieval-cache:
     name: warm Rust retrieval cache
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && !inputs.cuda_verify && inputs.platform != 'windows') }}
     needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 30

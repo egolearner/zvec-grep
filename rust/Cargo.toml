@@ -88,9 +88,31 @@ opt-level = 1
 debug = 0
 
 # Keep SHA-256 verification (standalone bundle tests and live model checks) at
-# full speed while keeping cold dependency builds fast.
+# full speed, and optimize the hottest runtime dependencies at -O2 without
+# paying -O2 cold-compile cost across all 480+ crates and C parser tables.
 [profile.dev.package.sha2]
 opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.dev.package.serde]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.tokenizers]
+opt-level = 2
 
 # Keep build scripts and proc-macros unoptimized so cold builds and cargo check
 # do not spend minutes optimizing syn/derive/build-helper crates.
