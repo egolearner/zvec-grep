@@ -310,7 +310,6 @@ jobs:
                 --cargo-cli-archive target/cargo-cli.tgz
               # Only after testing/snapshotting raw Cargo output may the test
               # harness prepare runtime directories for non-zg executables.
-              cargo metadata --locked --format-version 1 > target/ci-metadata.json
               cargo test --locked --workspace --all-targets --features zg/cuda --no-run \
                 --message-format=json > target/ci-tests.json
               python3 scripts/cuda/runtime.py --cargo-messages target/ci-tests.json --destination target/debug
@@ -319,8 +318,7 @@ jobs:
               native_dirs="$(find /work/rust/target/debug -name "*.so*" -printf "%h\n" | sort -u | paste -sd :)"
               export LD_LIBRARY_PATH="${native_dirs}:${LD_LIBRARY_PATH:-}"
               export ORT_DYLIB_PATH=/work/rust/target/debug/libonnxruntime.so.1
-              cargo nextest run --cargo-metadata target/ci-metadata.json \
-                --binaries-metadata target/ci-tests.json --no-fail-fast
+              cargo nextest run --locked --workspace --all-targets --features zg/cuda --no-fail-fast
               ./target/debug/zg --rg "zvec-grep Rust workspace" README.md
             '
       - name: Build and exercise the original Windows Cargo CLI without library overrides
@@ -344,16 +342,23 @@ jobs:
         run: |
           import os, pathlib, subprocess
           pathlib.Path("target").mkdir(exist_ok=True)
-          # Capture both Cargo metadata and test artifacts once so nextest runs
-          # the exact compiled executables directly without re-invoking Cargo.
-          with pathlib.Path("target/ci-metadata.json").open("w", encoding="utf-8") as metadata:
-              subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"], stdout=metadata, check=True)
-          command = ["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-run", "--message-format=json"]
           if os.environ["CUDA_VERIFY"] == "true":
-              command += ["--features", "zg/cuda"]
-          # Direct file output also avoids PowerShell 5's UTF-16 redirection.
-          with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
-              subprocess.run(command, stdout=output, check=True)
+              # CUDA packaging consumes raw Cargo compiler-artifact messages.
+              command = ["cargo", "test", "--locked", "--workspace", "--all-targets",
+                         "--no-run", "--message-format=json", "--features", "zg/cuda"]
+              with pathlib.Path("target/ci-tests.json").open("w", encoding="utf-8") as output:
+                  subprocess.run(command, stdout=output, check=True)
+          else:
+              # Capture Cargo metadata and nextest binary metadata once so the
+              # test step runs compiled binaries directly with zero Cargo rebuilds.
+              with pathlib.Path("target/ci-metadata.json").open("w", encoding="utf-8") as metadata:
+                  subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1"],
+                                 stdout=metadata, check=True)
+              with pathlib.Path("target/ci-binaries.json").open("w", encoding="utf-8") as binaries:
+                  subprocess.run([
+                      "cargo", "nextest", "list", "--locked", "--workspace", "--all-targets",
+                      "--list-type", "binaries-only", "--message-format", "json",
+                  ], stdout=binaries, check=True)
       - name: Verify real PDF and PP-S with the compiled CLI
         if: ${{ !matrix.cuda }}
         timeout-minutes: 10
@@ -399,12 +404,16 @@ jobs:
         shell: python
         run: |
           import os, pathlib, subprocess, sys
-          command = [
-              "cargo", "nextest", "run",
-              "--cargo-metadata", "target/ci-metadata.json",
-              "--binaries-metadata", "target/ci-tests.json",
-              "--no-fail-fast",
-          ]
+          if os.environ["CUDA_VERIFY"] == "true":
+              command = ["cargo", "nextest", "run", "--locked", "--workspace", "--all-targets",
+                         "--features", "zg/cuda", "--no-fail-fast"]
+          else:
+              command = [
+                  "cargo", "nextest", "run",
+                  "--cargo-metadata", "target/ci-metadata.json",
+                  "--binaries-metadata", "target/ci-binaries.json",
+                  "--no-fail-fast",
+              ]
           environment = dict(os.environ)
           ramdisk = None
           if sys.platform == "darwin":
@@ -480,16 +489,18 @@ jobs:
         shell: python
         run: |
           import json, os, pathlib
-          records = [json.loads(line) for line in pathlib.Path("target/ci-tests.json").read_text(encoding="utf-8").splitlines()]
           if os.environ["CUDA_VERIFY"] == "true":
               # Run the exact transferable test payload, not the original OUT_DIR.
               binaries = ([str(pathlib.Path("target/cuda-tests/bin/zg_engine.exe").resolve())]
                           if os.name == "nt" else ["/work/rust/target/cuda-tests/bin/zg_engine"])
           else:
-              binaries = [record["executable"] for record in records
-                          if record.get("reason") == "compiler-artifact"
-                          and record["target"]["name"] == "zg_engine"
-                          and record["profile"]["test"] and record.get("executable")]
+              payload = json.loads(pathlib.Path("target/ci-binaries.json").read_text(encoding="utf-8"))
+              binaries = [
+                  entry["binary-path"]
+                  for binary_id, entry in payload["rust-binaries"].items()
+                  if entry.get("kind") == "lib"
+                  and (binary_id == "zg-engine" or entry.get("binary-name") in ("zg_engine", "zg-engine"))
+              ]
           assert len(binaries) == 1, f"Expected one zg-engine test executable: {binaries}"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"path={binaries[0]}\n")
