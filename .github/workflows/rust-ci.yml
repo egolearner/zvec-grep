@@ -428,10 +428,6 @@ jobs:
                   "--binaries-metadata", "target/ci-binaries.json",
                   "--no-fail-fast",
               ]
-              if os.name == "nt":
-                  # Windows tests spend most wall time waiting on SQLite FlushFileBuffers
-                  # and NTFS I/O; 2x core count overlaps disk waits on 16 GiB runners.
-                  command += ["--test-threads=8"]
           environment = dict(os.environ)
           ramdisk = None
           if sys.platform == "darwin":
