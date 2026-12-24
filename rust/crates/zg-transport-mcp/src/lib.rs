@@ -3,6 +3,7 @@
 //! This crate owns MCP schemas, formatting and user-mediated index setup. It translates tool input
 //! into typed requests executed by the engine or the resident workspace provider.
 
+mod code_search;
 mod consent;
 mod request;
 mod rg_format;
@@ -75,9 +76,10 @@ pub const AGENT_TOOL_NAMES: [&str; 4] = [
     "zvec_grep_find_definition",
     AGENT_TOOL_NAME,
 ];
-pub const FULL_TOOL_NAMES: [&str; 9] = [
+pub const FULL_TOOL_NAMES: [&str; 10] = [
     "zvec_grep_callees",
     "zvec_grep_callers",
+    "zvec_grep_code_search",
     "zvec_grep_find_definition",
     "zvec_grep_index",
     "zvec_grep_index_drop",
@@ -684,6 +686,25 @@ impl ZvecGrepMcpServer {
             Ok(removed) => drop_result_to_result(&root, &removed),
             Err(error) => error_result(&error),
         })
+    }
+
+    #[tool(
+        name = "zvec_grep_code_search",
+        description = "Structured, bounded, production-prioritized code search backed by zvec-grep. Combines native ripgrep matching, exact indexed symbol definitions, resolved production callers (when graph-indexed), and zero-match hybrid semantic/symbol rescue.",
+        annotations(
+            title = "Structured indexed code search",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn zvec_grep_code_search(
+        &self,
+        Parameters(input): Parameters<code_search::CodeSearchInput>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        code_search::execute(&self.engine, &self.index_operations, input, context).await
     }
 
     #[tool(
@@ -3302,7 +3323,9 @@ mod tests {
             ZvecGrepMcpServer::full_direct(Arc::new(ZvecGrep::new()), Arc::new(FixedStatus));
         for tool in server.listed_tools() {
             let arguments = match tool.name.as_ref() {
-                "zvec_grep_search" => serde_json::json!({"root": test_root(), "query": "needle"}),
+                "zvec_grep_search" | "zvec_grep_code_search" => {
+                    serde_json::json!({"root": test_root(), "query": "needle"})
+                }
                 "zvec_grep_rg" => serde_json::json!({"root": test_root(), "command": "rg needle"}),
                 "zvec_grep_callers" | "zvec_grep_callees" | "zvec_grep_find_definition" => {
                     serde_json::json!({"root": test_root(), "symbol": "run"})

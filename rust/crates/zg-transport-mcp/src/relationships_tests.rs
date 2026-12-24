@@ -175,6 +175,7 @@ impl RelationshipsOnly {
                     }),
                     line: Some(12),
                     column: Some(0),
+                    snippet: None,
                 },
                 RelationshipEdge {
                     kind: zg_engine::api::relationships::GraphEdgeKind::Calls,
@@ -187,8 +188,10 @@ impl RelationshipsOnly {
                     symbol: None,
                     line: None,
                     column: None,
+                    snippet: None,
                 },
             ],
+            possible_call_sites: Vec::new(),
         }];
         self.calls
             .lock()

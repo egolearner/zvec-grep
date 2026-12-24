@@ -1,8 +1,22 @@
 //! Current file-path lookup without an index or model.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::context::options::QueryFilter;
+use crate::domain::GlobRule;
+
+/// Priority tier for ordering symbol definitions, call sites, and search results:
+/// production code (0) precedes generated/dependency (1), examples/fixtures (2), and tests (3).
+#[must_use]
+pub fn symbol_path_priority(path: &Path) -> u8 {
+    crate::pipelines::indexed_search::ranking::paths::symbol_path_priority(path)
+}
+
+/// Returns true when every positive glob rule explicitly targets non-production paths.
+#[must_use]
+pub fn globs_target_non_production(globs: &[GlobRule]) -> bool {
+    crate::pipelines::indexed_search::ranking::paths::globs_target_non_production(globs)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct PathsOptions {

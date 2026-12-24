@@ -44,6 +44,31 @@ pub fn write_relationships(
         writeln!(writer, "  {}:", theme.metadata_label(label))?;
         if matched.edges.is_empty() {
             writeln!(writer, "    No resolved call sites.")?;
+            if !matched.possible_call_sites.is_empty() {
+                writeln!(
+                    writer,
+                    "    {}",
+                    theme.metadata_label(
+                        "Unresolved textual call-site candidates (static graph missed; verify before relying):"
+                    )
+                )?;
+                for site in &matched.possible_call_sites {
+                    let path = clean(&output_path(&site.file_path).display().to_string());
+                    let location = format!("{path}:{}", site.line);
+                    match &site.symbol {
+                        Some(sym) => writeln!(
+                            writer,
+                            "      {}  ({})",
+                            theme.path(&location),
+                            clean(&sym.name)
+                        )?,
+                        None => writeln!(writer, "      {}", theme.path(&location))?,
+                    }
+                    for line in site.snippet.lines() {
+                        writeln!(writer, "        {line}")?;
+                    }
+                }
+            }
         }
         for edge in &matched.edges {
             let endpoint = edge.symbol.as_ref().map_or_else(
@@ -80,6 +105,11 @@ pub fn write_relationships(
                 }),
                 theme.path(&location)
             )?;
+            if let Some(snippet) = &edge.snippet {
+                for line in snippet.lines() {
+                    writeln!(writer, "        {line}")?;
+                }
+            }
         }
         if matched.truncated {
             writeln!(
@@ -141,6 +171,7 @@ mod tests {
                         symbol: Some(symbol("send", "net.rs")),
                         line: Some(3),
                         column: Some(0),
+                        snippet: None,
                     },
                     RelationshipEdge {
                         kind: zg_engine::api::relationships::GraphEdgeKind::Calls,
@@ -149,6 +180,7 @@ mod tests {
                         symbol: Some(symbol("send", "net.rs")),
                         line: Some(7),
                         column: None,
+                        snippet: None,
                     },
                     RelationshipEdge {
                         kind: zg_engine::api::relationships::GraphEdgeKind::Calls,
@@ -157,8 +189,10 @@ mod tests {
                         symbol: None,
                         line: None,
                         column: None,
+                        snippet: None,
                     },
                 ],
+                possible_call_sites: Vec::new(),
             }],
             suggestions: Vec::new(),
         };
@@ -176,6 +210,7 @@ mod tests {
             symbol: symbol("run", "other.rs"),
             truncated: false,
             edges: Vec::new(),
+            possible_call_sites: Vec::new(),
         });
         let text = render(&result, Direction::In);
         assert!(text.contains("\nrun  other.rs:1\n  Callers:\n    No resolved call sites.\n"));

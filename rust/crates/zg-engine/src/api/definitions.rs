@@ -78,6 +78,8 @@ pub enum DefinitionSource {
 pub struct DefinitionMatch {
     #[serde(flatten)]
     pub symbol: SymbolDefinition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_kind: Option<String>,
     pub declaration: bool,
     pub signature: Option<String>,
     pub source: Option<DefinitionSource>,
@@ -95,4 +97,7 @@ pub struct DefinitionResult {
     /// The on-demand scan could not inspect every candidate within its budget.
     #[serde(default)]
     pub scan_incomplete: bool,
+    /// Best-effort similarly named definitions when no exact match was found.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<SymbolDefinition>,
 }

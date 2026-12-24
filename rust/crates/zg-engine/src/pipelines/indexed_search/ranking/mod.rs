@@ -1,5 +1,5 @@
 //! Rerank recalled code within the positions assigned to code by fusion.
-mod paths;
+pub(crate) mod paths;
 mod query;
 mod support;
 

@@ -11,16 +11,20 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     EngineError, EngineResult,
     api::relationships::{
-        MAX_SYMBOL_MATCHES, RelationshipEdge, RelationshipOptions, RelationshipResult,
-        SymbolRelationships,
+        MAX_SYMBOL_MATCHES, PossibleCallSite, RelationshipEdge, RelationshipOptions,
+        RelationshipResult, SymbolRelationships,
     },
-    domain::{Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind},
-    pipelines::symbols::{
-        lookup::{
-            compare_symbols, describe, lexical_scope, load_symbols, select_exact, symbol_filter,
-            visit_symbols,
+    domain::{Entity, EntityId, EntityMetadata, FileEdge, FileRecord, GraphEdgeKind, Range},
+    pipelines::{
+        indexed_search::ranking::paths::{globs_target_non_production, symbol_path_priority},
+        symbols::{
+            lookup::{
+                compare_symbols, describe, extract_line_snippet, lexical_scope, load_symbols,
+                matches_path_scope, select_exact, suggest_exact_symbols, suggest_symbols,
+                symbol_filter, visit_symbols,
+            },
+            storage::SymbolStorage,
         },
-        storage::SymbolStorage,
     },
     storage::{
         ReadView,
@@ -29,8 +33,9 @@ use crate::{
     },
 };
 
-const MAX_SYMBOL_SUGGESTIONS: usize = 5;
 const ENDPOINT_BATCH_SIZE: usize = 256;
+const MAX_POSSIBLE_CALL_SITES: usize = 8;
+const CALL_SITE_SNIPPET_MAX_CHARS: usize = 260;
 
 fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
     if signal.is_some_and(CancellationToken::is_cancelled) {
@@ -46,10 +51,17 @@ pub(super) fn query_symbols(
 ) -> EngineResult<RelationshipResult> {
     check_cancelled(options.signal.as_ref())?;
     let filter = symbol_filter(storage, &options.globs)?;
-    let mut result = collect_relationships(storage, Some(&filter), options, direction)?;
-    result
-        .matches
-        .sort_by(|a, b| compare_symbols(&a.symbol, &b.symbol));
+    let prioritize_prod = !globs_target_non_production(&options.globs);
+    let mut result = collect_relationships(storage, Some(&filter), options, direction, prioritize_prod)?;
+    result.matches.sort_by(|a, b| {
+        if prioritize_prod {
+            symbol_path_priority(&a.symbol.file_path)
+                .cmp(&symbol_path_priority(&b.symbol.file_path))
+                .then_with(|| compare_symbols(&a.symbol, &b.symbol))
+        } else {
+            compare_symbols(&a.symbol, &b.symbol)
+        }
+    });
     Ok(result)
 }
 
@@ -58,17 +70,26 @@ fn collect_relationships(
     filter: Option<&StorageSearchFilter>,
     options: &RelationshipOptions,
     direction: Direction,
+    prioritize_prod: bool,
 ) -> EngineResult<RelationshipResult> {
     check_cancelled(options.signal.as_ref())?;
     // Selection reads metadata, file records and bodies together: file_id alone
     // cannot detect a same-ID rewrite between these steps.
-    let (name, scope, definitions) = storage.read_snapshot(|view| {
+    let (name, scope, mut definitions) = storage.read_snapshot(|view| {
         check_cancelled(options.signal.as_ref())?;
         view.ensure_graph()?;
         select_exact(&options.symbol, |name, scope| {
             find_symbols(view, name, scope, filter)
         })
     })?;
+    if definitions.is_empty()
+        && let Some(scope_str) = scope.as_deref().filter(|s| !s.is_empty())
+    {
+        definitions = storage.read_snapshot(|view| {
+            check_cancelled(options.signal.as_ref())?;
+            find_path_scoped_symbols(view, &name, scope_str, filter)
+        })?;
+    }
     let definitions = prefer_definitions(definitions);
     let mut matches = Vec::new();
     for stored in &definitions {
@@ -84,6 +105,7 @@ fn collect_relationships(
                 options.limit.unwrap_or(20),
                 direction,
                 options.kinds.as_deref(),
+                prioritize_prod,
                 options.signal.as_ref(),
             )
         })? {
@@ -152,6 +174,7 @@ fn collect_match(
     limit: usize,
     direction: Direction,
     kinds: Option<&[GraphEdgeKind]>,
+    prioritize_prod: bool,
     signal: Option<&CancellationToken>,
 ) -> EngineResult<Option<SymbolRelationships>> {
     let id = stored.entity.id();
@@ -167,18 +190,35 @@ fn collect_match(
     let Some(symbol) = describe(stored) else {
         return Ok(None);
     };
-    // Cache only within this definition's snapshot, including self-loops.
-    let mut symbols = HashMap::from([(id.clone(), Some(symbol.clone()))]);
+    // Fetch a wider candidate window before prioritizing production call sites over
+    // tests/fixtures so alphabetical test paths do not crowd out production callers.
+    let candidate_limit = if prioritize_prod {
+        limit.saturating_mul(4).clamp(limit.saturating_add(1), 120)
+    } else {
+        limit.saturating_add(1)
+    };
     let mut edges = neighborhood(
         storage,
         id.as_str(),
         direction,
         kinds,
-        limit.saturating_add(1),
+        candidate_limit,
         signal,
     )?;
     let truncated = edges.len() > limit;
+    if prioritize_prod && edges.len() > 1 {
+        edges.sort_by(|(a_edge, a_path), (b_edge, b_path)| {
+            symbol_path_priority(a_path)
+                .cmp(&symbol_path_priority(b_path))
+                .then_with(|| a_path.cmp(b_path))
+                .then_with(|| a_edge.line.cmp(&b_edge.line))
+                .then_with(|| a_edge.column.cmp(&b_edge.column))
+        });
+    }
     edges.truncate(limit);
+
+    // Cache only within this definition's snapshot, including self-loops.
+    let mut symbols = HashMap::from([(id.clone(), Some(symbol.clone()))]);
     let targets: Vec<_> = edges
         .iter()
         .map(|(edge, _)| {
@@ -199,16 +239,27 @@ fn collect_match(
     check_cancelled(signal)?;
     let endpoints = get_entities(storage, &missing)?;
     check_cancelled(signal)?;
-    for id in missing {
-        symbols.insert(id.clone(), endpoints.get(&id).and_then(describe));
+    for endpoint_id in missing {
+        symbols.insert(
+            endpoint_id.clone(),
+            endpoints.get(&endpoint_id).and_then(describe),
+        );
     }
-    Ok(Some(SymbolRelationships {
-        symbol,
-        truncated,
-        edges: edges
-            .into_iter()
-            .zip(targets)
-            .map(|((edge, file_path), target)| RelationshipEdge {
+
+    let rendered_edges: Vec<RelationshipEdge> = edges
+        .into_iter()
+        .zip(targets)
+        .map(|((edge, file_path), target)| {
+            let source_entity = if edge.source == id.as_str() {
+                Some(stored)
+            } else {
+                endpoints.get(&EntityId::from_string(edge.source.clone()))
+            };
+            let snippet = edge
+                .line
+                .zip(source_entity)
+                .and_then(|(line, ent)| extract_line_snippet(ent, line, 1, CALL_SITE_SNIPPET_MAX_CHARS));
+            RelationshipEdge {
                 kind: edge.kind,
                 direction: if edge.source == edge.target {
                     Direction::Both
@@ -221,54 +272,163 @@ fn collect_match(
                 symbol: symbols.get(&target).cloned().flatten(),
                 line: edge.line,
                 column: edge.column,
-            })
-            .collect(),
+                snippet,
+            }
+        })
+        .collect();
+
+    // When static graph resolution found zero incoming callers (common with dynamic
+    // dispatch, DI singletons, path-aliased imports, or interfaces), surface bounded
+    // production-first textual call-site candidates explicitly marked as unresolved.
+    let possible_call_sites = if direction == Direction::In && rendered_edges.is_empty() {
+        find_possible_call_sites(storage, stored, prioritize_prod, signal).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok(Some(SymbolRelationships {
+        symbol,
+        truncated,
+        edges: rendered_edges,
+        possible_call_sites,
     }))
 }
 
-/// Bounded best-effort suggestions, never relationship query roots.
-/// Do not require the requested scope: a misspelled scope is a useful retry case.
-fn suggest_symbols(
+fn find_possible_call_sites(
     storage: &ReadView<'_>,
-    name: &str,
-    filter: Option<&StorageSearchFilter>,
-) -> EngineResult<Vec<StoredEntity>> {
-    let query = name.to_lowercase();
-    let hits = storage.search_fts(&query, 100, filter)?;
-    let mut seen = HashSet::new();
-    let ids: Vec<_> = hits
+    defined: &StoredEntity,
+    prioritize_prod: bool,
+    signal: Option<&CancellationToken>,
+) -> EngineResult<Vec<PossibleCallSite>> {
+    let Some(EntityMetadata::Code(meta)) = defined.entity.metadata() else {
+        return Ok(Vec::new());
+    };
+    let Some(name) = meta.symbol_name.as_deref() else {
+        return Ok(Vec::new());
+    };
+    // Skip short or generic names to keep unresolved candidates high-signal.
+    if name.len() < 5 {
+        return Ok(Vec::new());
+    }
+    check_cancelled(signal)?;
+    // Preserve camelCase boundaries for the `code` FTS analyzer.
+    let hits = storage.search_fts(name, 80, None)?;
+    let mut seen_ids = HashSet::new();
+    let ids: Vec<EntityId> = hits
         .into_iter()
-        .map(|hit| hit.entity_id)
-        .filter(|id| seen.insert(id.clone()))
+        .map(|h| h.entity_id)
+        .filter(|id| id != defined.entity.id() && seen_ids.insert(id.clone()))
         .collect();
-    let mut metadata = storage.fetch_code_metadata(&ids)?;
-    let mut candidates: Vec<_> = ids
-        .into_iter()
-        .filter_map(|id| {
-            let (file_id, metadata) = metadata.remove(&id)?;
-            let rank = suggestion_rank(&query, metadata.symbol_name.as_deref()?)?;
-            Some((id, file_id, rank))
-        })
-        .collect();
-    // Stable sort preserves FTS relevance within each name-match category.
-    // Rank before limiting, and hydrate only the selected visible definitions.
-    candidates.sort_by_key(|(_, _, rank)| *rank);
-    let file_ids: Vec<_> = candidates
-        .iter()
-        .map(|(_, file_id, _)| *file_id)
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let metadata_map = storage.fetch_code_metadata(&ids)?;
+    let file_ids: Vec<_> = metadata_map
+        .values()
+        .map(|(fid, _)| *fid)
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
     let files = storage.fetch_files(&file_ids)?;
-    let selected: Vec<_> = candidates
+    let mut ordered: Vec<(u8, EntityId, FileRecord)> = ids
         .into_iter()
-        .filter_map(|(id, file_id, _)| {
-            let file = files.get(&file_id)?;
-            file.index_status().is_indexed().then(|| (id, file.clone()))
+        .filter_map(|id| {
+            let (fid, _) = metadata_map.get(&id)?;
+            let file = files.get(fid)?;
+            if !file.index_status().is_indexed() {
+                return None;
+            }
+            let prio = if prioritize_prod {
+                symbol_path_priority(file.relative_path())
+            } else {
+                0
+            };
+            Some((prio, id, file.clone()))
         })
-        .take(MAX_SYMBOL_SUGGESTIONS)
         .collect();
-    load_symbols(storage, selected)
+    ordered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.relative_path().cmp(b.2.relative_path()))
+    });
+    let selected: Vec<(EntityId, FileRecord)> = ordered
+        .into_iter()
+        .take(24)
+        .map(|(_, id, file)| (id, file))
+        .collect();
+    let loaded = load_symbols(storage, selected)?;
+    let mut out = Vec::new();
+    let mut seen_sites = HashSet::new();
+    for ent in &loaded {
+        check_cancelled(signal)?;
+        let Range::Text(range) = ent.entity.source_range() else {
+            continue;
+        };
+        let text = match ent.entity.content() {
+            crate::domain::Content::Code(text) | crate::domain::Content::Text(text) => text.as_str(),
+            crate::domain::Content::Image(_) => continue,
+        };
+        let ent_symbol = describe(ent);
+        for (idx, line_text) in text.lines().enumerate() {
+            let line_no = range.start_line() + idx;
+            if !looks_like_call_site(line_text, name) {
+                continue;
+            }
+            let path = ent.file.relative_path().to_path_buf();
+            if !seen_sites.insert((path.clone(), line_no)) {
+                continue;
+            }
+            if let Some(snippet) =
+                extract_line_snippet(ent, line_no, 0, CALL_SITE_SNIPPET_MAX_CHARS)
+            {
+                out.push(PossibleCallSite {
+                    file_path: path,
+                    line: line_no,
+                    symbol: ent_symbol.clone(),
+                    snippet,
+                });
+                if out.len() >= MAX_POSSIBLE_CALL_SITES {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn looks_like_call_site(line: &str, name: &str) -> bool {
+    let trimmed = line.trim_start();
+    // Skip comments and declaration headers.
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("func ")
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("function ")
+        || trimmed.starts_with("public ")
+        || trimmed.starts_with("private ")
+        || trimmed.starts_with("protected ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("from ")
+    {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = line[offset..].find(name) {
+        let abs = offset + pos;
+        let end = abs + name.len();
+        let left_ok = abs == 0
+            || !bytes[abs - 1].is_ascii_alphanumeric() && bytes[abs - 1] != b'_';
+        let after = line[end..].trim_start();
+        let right_is_call = after.starts_with('(') || after.starts_with('<');
+        if left_ok && right_is_call {
+            return true;
+        }
+        offset = end;
+    }
+    false
 }
 
 /// Resolve bounded roots and reuse their checked file records while hydrating.
@@ -287,13 +447,35 @@ pub(super) fn find_symbols(
     load_symbols(storage, selected)
 }
 
-/// Exact bare-name candidates for a wrong scope, bounded without an overflow error.
-fn suggest_exact_symbols(
+fn find_path_scoped_symbols(
     storage: &ReadView<'_>,
     name: &str,
+    scope: &str,
     filter: Option<&StorageSearchFilter>,
 ) -> EngineResult<Vec<StoredEntity>> {
-    let selected = select_symbols(storage, name, None, filter, MAX_SYMBOL_SUGGESTIONS)?;
+    let mut selected = Vec::new();
+    visit_symbols(
+        storage,
+        name,
+        None,
+        filter,
+        || Ok(()),
+        |_, _| true,
+        |id, file, _| {
+            if matches_path_scope(file.relative_path(), scope) {
+                selected.push((id.clone(), file.clone()));
+                if selected.len() > MAX_SYMBOL_MATCHES {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        },
+    )?;
+    if selected.len() > MAX_SYMBOL_MATCHES {
+        return Err(EngineError::invalid_argument(format!(
+            "symbol query matches more than {MAX_SYMBOL_MATCHES} indexed definitions; use a narrower scope::name or glob filter",
+        )));
+    }
     load_symbols(storage, selected)
 }
 
@@ -382,24 +564,6 @@ fn neighborhood(
         }
         Ok(edges)
     })
-}
-
-/// Smaller ranks are better; reverse containment needs a meaningful name length.
-fn suggestion_rank(query: &str, candidate: &str) -> Option<u8> {
-    let candidate = candidate.to_lowercase();
-    if candidate.is_empty() {
-        None
-    } else if candidate == query {
-        Some(0)
-    } else if candidate.starts_with(query) {
-        Some(1)
-    } else if candidate.contains(query) {
-        Some(2)
-    } else if candidate.chars().count() >= 3 && query.contains(&candidate) {
-        Some(3)
-    } else {
-        None
-    }
 }
 
 fn get_entities(

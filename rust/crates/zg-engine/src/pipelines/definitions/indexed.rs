@@ -6,11 +6,15 @@ use crate::{
         DEFAULT_DEFINITION_LIMIT, DefinitionMatch, DefinitionOptions, DefinitionResult,
     },
     domain::{EntityId, EntityMetadata, FileRecord},
-    pipelines::symbols::{
-        lookup::{
-            compare_symbols, describe, load_symbols, select_exact, symbol_filter, visit_symbols,
+    pipelines::{
+        indexed_search::ranking::paths::{globs_target_non_production, symbol_path_priority},
+        symbols::{
+            lookup::{
+                compare_symbols, describe, load_symbols, matches_path_scope, select_exact,
+                suggest_exact_symbols, suggest_symbols, symbol_filter, visit_symbols,
+            },
+            storage::SymbolStorage,
         },
-        storage::SymbolStorage,
     },
     storage::{ReadView, types::StorageSearchFilter},
 };
@@ -23,12 +27,55 @@ pub(super) fn search(
     check_cancelled(options.signal.as_ref())?;
     let filter = symbol_filter(storage, &options.globs)?;
     let limit = options.limit.unwrap_or(DEFAULT_DEFINITION_LIMIT);
+    let prioritize_prod = !globs_target_non_production(&options.globs);
     storage.read_snapshot(|view| {
         check_cancelled(options.signal.as_ref())?;
-        let (_, _, groups) = select_exact(&options.symbol, |name, scope| {
-            definition_groups(view, name, scope, &filter, options, limit)
+        let (name, scope, mut groups) = select_exact(&options.symbol, |name, scope| {
+            definition_groups(view, name, scope, &filter, options, limit, prioritize_prod)
         })?;
-        load_definitions(view, groups, limit, options)
+        // Fallback: match module/package-qualified scope against workspace file paths
+        // (e.g. Go `config::New` or Rust `crate_name::mod::Type`).
+        if groups.is_empty()
+            && let Some(scope_str) = scope.as_deref().filter(|s| !s.is_empty())
+        {
+            groups = path_scoped_definition_groups(
+                view,
+                &name,
+                scope_str,
+                &filter,
+                options,
+                limit,
+                prioritize_prod,
+            )?;
+        }
+        let mut result = load_definitions(view, groups, limit, options)?;
+        if result.matches.is_empty() {
+            let mut suggestions = Vec::new();
+            if scope.is_some() {
+                suggestions = suggest_exact_symbols(view, &name, Some(&filter))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(describe)
+                    .collect();
+            }
+            if suggestions.is_empty() {
+                suggestions = suggest_symbols(view, &name, Some(&filter))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(describe)
+                    .collect();
+            }
+            // If globs filtered out everything, also offer unscoped exact suggestions.
+            if suggestions.is_empty() && !options.globs.is_empty() {
+                suggestions = suggest_exact_symbols(view, &name, None)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(describe)
+                    .collect();
+            }
+            result.suggestions = suggestions;
+        }
+        Ok(result)
     })
 }
 
@@ -39,6 +86,7 @@ fn definition_groups(
     filter: &StorageSearchFilter,
     options: &DefinitionOptions,
     limit: usize,
+    prioritize_prod: bool,
 ) -> EngineResult<Vec<(FileRecord, Vec<EntityId>)>> {
     let mut groups = BTreeMap::new();
     let mut relative = BTreeMap::new();
@@ -55,7 +103,12 @@ fn definition_groups(
             } else {
                 &mut groups
             };
-            let key = (definition_rank(code), file.relative_path().clone());
+            let path_prio = if prioritize_prod {
+                symbol_path_priority(file.relative_path())
+            } else {
+                0
+            };
+            let key = (path_prio, definition_rank(code), file.relative_path().clone());
             let (_, ids) = groups
                 .entry(key)
                 .or_insert_with(|| (file.clone(), Vec::new()));
@@ -71,6 +124,46 @@ fn definition_groups(
     if groups.is_empty() {
         groups = relative;
     }
+    Ok(groups.into_values().collect())
+}
+
+fn path_scoped_definition_groups(
+    view: &ReadView<'_>,
+    name: &str,
+    scope: &str,
+    filter: &StorageSearchFilter,
+    options: &DefinitionOptions,
+    limit: usize,
+    prioritize_prod: bool,
+) -> EngineResult<Vec<(FileRecord, Vec<EntityId>)>> {
+    let mut groups = BTreeMap::new();
+    visit_symbols(
+        view,
+        name,
+        None,
+        Some(filter),
+        || check_cancelled(options.signal.as_ref()),
+        |_, _| true,
+        |id, file, code| {
+            if !matches_path_scope(file.relative_path(), scope) {
+                return ControlFlow::Continue(());
+            }
+            let path_prio = if prioritize_prod {
+                symbol_path_priority(file.relative_path())
+            } else {
+                0
+            };
+            let key = (path_prio, definition_rank(code), file.relative_path().clone());
+            let (_, ids) = groups
+                .entry(key)
+                .or_insert_with(|| (file.clone(), Vec::new()));
+            ids.push(id.clone());
+            if groups.len() > limit + 1 {
+                groups.pop_last();
+            }
+            ControlFlow::Continue(())
+        },
+    )?;
     Ok(groups.into_values().collect())
 }
 
@@ -95,6 +188,7 @@ fn load_definitions(
                 {
                     matches.push(DefinitionMatch {
                         symbol,
+                        symbol_kind: code.symbol_type.map(|t| t.as_str().to_owned()),
                         declaration: code.is_declaration,
                         signature: code.signature.clone(),
                         source: preview::capture(
@@ -117,5 +211,6 @@ fn load_definitions(
         indexed: true,
         truncated,
         scan_incomplete: false,
+        suggestions: Vec::new(),
     })
 }

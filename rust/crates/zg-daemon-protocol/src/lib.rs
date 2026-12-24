@@ -256,7 +256,9 @@ mod tests {
                 symbol: None,
                 line: Some(5),
                 column: Some(0),
+                snippet: None,
             }],
+            possible_call_sites: Vec::new(),
         }];
         let result = zg_engine::api::relationships::RelationshipResult {
             matches,
@@ -320,7 +322,9 @@ mod tests {
                     symbol: Some(symbol.clone()),
                     line: Some(2),
                     column: Some(0),
+                    snippet: None,
                 }],
+                possible_call_sites: Vec::new(),
             }],
             suggestions: vec![symbol],
         };

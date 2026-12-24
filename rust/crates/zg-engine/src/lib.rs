@@ -174,6 +174,20 @@ impl ZvecGrep {
             .map_err(|error| error.report_here())
     }
 
+    /// Resolves the narrowest enclosing indexed code symbol for each `(relative_path, line)` pair.
+    /// Returns an empty map when the workspace has no index.
+    pub async fn enclosing_symbols(
+        &self,
+        root: Option<std::path::PathBuf>,
+        file_lines: Vec<(std::path::PathBuf, Vec<usize>)>,
+        signal: Option<tokio_util::sync::CancellationToken>,
+    ) -> EngineResult<std::collections::HashMap<(std::path::PathBuf, usize), String>> {
+        self.service
+            .enclosing_symbols(root, file_lines, signal)
+            .await
+            .map_err(|error| error.report_here())
+    }
+
     pub async fn info(&self, options: InfoOptions) -> EngineResult<InfoResult> {
         self.service
             .info(options)

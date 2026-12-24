@@ -120,6 +120,38 @@ impl EngineService {
         .await
     }
 
+    pub(crate) async fn enclosing_symbols(
+        &self,
+        root: Option<std::path::PathBuf>,
+        file_lines: Vec<(std::path::PathBuf, Vec<usize>)>,
+        signal: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<std::collections::HashMap<(std::path::PathBuf, usize), String>, EngineError> {
+        self.ensure_open()?;
+        if file_lines.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let read = crate::pipelines::symbols::storage::SymbolRead {
+            operation: "enclosing_symbols",
+            root: root.as_deref(),
+            signal: signal.as_ref(),
+            lock_timeout_ms: Some(2_000),
+        };
+        let cache = self.read_session_cache();
+        let result = crate::pipelines::symbols::storage::read_index(
+            &self.indexing,
+            read,
+            cache.as_ref(),
+            |_| Ok(()),
+            move |storage| {
+                storage.read_snapshot(|view| {
+                    crate::pipelines::symbols::lookup::enclosing_symbols_in_view(view, &file_lines)
+                })
+            },
+        )
+        .await?;
+        Ok(result.unwrap_or_default())
+    }
+
     fn read_session_cache(&self) -> Option<ReadSessionCache> {
         self.read_sessions
             .lock()

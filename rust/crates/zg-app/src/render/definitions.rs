@@ -81,6 +81,16 @@ pub fn write_definitions(
             theme.warning("... more matches omitted; narrow the scope or globs")
         )?;
     }
+    if !result.suggestions.is_empty() {
+        writeln!(
+            writer,
+            "\n{}",
+            theme.metadata_label("Suggestions (retry with an exact name):")
+        )?;
+        for symbol in &result.suggestions {
+            writeln!(writer, "  {}", definition(symbol, theme))?;
+        }
+    }
     Ok(())
 }
 
@@ -110,6 +120,7 @@ mod tests {
                     start_line: 2,
                     end_line: 5,
                 },
+                symbol_kind: Some("function".into()),
                 declaration: false,
                 signature: None,
                 source: None,

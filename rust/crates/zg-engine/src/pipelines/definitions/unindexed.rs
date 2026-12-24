@@ -125,6 +125,7 @@ pub(super) async fn search(
             indexed: false,
             truncated,
             scan_incomplete: scan.incomplete,
+            suggestions: Vec::new(),
         })
     })
     .await
@@ -152,6 +153,7 @@ fn insert_match(
     }
     let item = DefinitionMatch {
         symbol,
+        symbol_kind: code.symbol_type.map(|t| t.as_str().to_owned()),
         declaration: code.is_declaration,
         signature: code.signature,
         source: preview::capture(mode, code.is_declaration, content),

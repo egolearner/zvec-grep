@@ -85,6 +85,24 @@ pub struct RelationshipEdge {
     pub line: Option<usize>,
     /// Zero-based byte column.
     pub column: Option<usize>,
+    /// Bounded source lines around the call site extracted from the indexed entity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// Textual call-site candidate returned only when static graph resolution found no callers.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PossibleCallSite {
+    #[serde(with = "native_path")]
+    pub file_path: PathBuf,
+    /// One-based source line of the candidate call site.
+    pub line: usize,
+    /// Enclosing symbol containing the candidate line, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolDefinition>,
+    /// Bounded source snippet around the candidate line.
+    pub snippet: String,
 }
 
 /// One matched definition and its resolved edges, preserving distinct source locations.
@@ -96,6 +114,9 @@ pub struct SymbolRelationships {
     /// Whether additional visible edges were omitted by the per-symbol limit.
     pub truncated: bool,
     pub edges: Vec<RelationshipEdge>,
+    /// Best-effort unresolved textual call-site candidates when static graph resolution found none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possible_call_sites: Vec<PossibleCallSite>,
 }
 
 /// Exact relationship matches, or suggestions to retry when no definition matched.
