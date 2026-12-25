@@ -26,7 +26,7 @@ use zg_engine::{
         definitions::{DefinitionMatch, DefinitionOptions, DefinitionPreview, DefinitionSource},
         index::options::GlobRule,
         paths::{globs_target_non_production, symbol_path_priority},
-        relationships::{Direction, RelationshipOptions},
+        relationships::{Direction, GraphEdgeKind, RelationshipOptions},
     },
 };
 
@@ -39,6 +39,7 @@ const MAX_OUTPUT_BYTES: usize = 14_000;
 const MAX_DEF_SNIPPET_LINES: usize = 14;
 const MAX_DEF_HEADER_BYTES: usize = 1_600;
 const MAX_CALLERS_IN_HEADER: usize = 5;
+const CALLER_CANDIDATE_LIMIT: usize = 25;
 const MAX_LINE_CHARS: usize = 260;
 const MIN_SYMBOL_ENRICH_LEN: usize = 5;
 const MAX_ENCLOSING_LOOKUP_FILES: usize = 30;
@@ -81,17 +82,109 @@ pub(crate) struct TranslatedPatterns {
 }
 
 /// Normalizes git pathspec directory wildcards (`*/foo`, `a/*/b`) to recursive globs (`**/foo`, `a/**/b`)
-/// because git pathspec `*` matches across `/` whereas ripgrep globs do not.
-fn normalize_git_dir_wildcards(pattern: &str) -> String {
-    let mut out = if let Some(rest) = pattern.strip_prefix("*/") {
+/// and expands `dir/*suffix` to also include `dir/**/*suffix`, matching git pathspec `*` semantics
+/// where `*` matches across `/`.
+fn expand_git_glob_variants(pattern: &str) -> Vec<String> {
+    let mut normalized = if let Some(rest) = pattern.strip_prefix("*/") {
         format!("**/{rest}")
     } else {
         pattern.to_owned()
     };
-    while out.contains("/*/") {
-        out = out.replace("/*/", "/**/");
+    while normalized.contains("/*/") {
+        normalized = normalized.replace("/*/", "/**/");
+    }
+    let mut out = vec![normalized.clone()];
+    if let Some((prefix, last)) = normalized.rsplit_once('/')
+        && !prefix.is_empty()
+        && !prefix.ends_with("/**")
+        && prefix != "**"
+        && last.contains('*')
+        && !last.starts_with("**")
+    {
+        out.push(format!("{prefix}/**/{last}"));
     }
     out
+}
+
+/// Escapes unescaped `{` characters that do not begin a valid `{m}`, `{m,}`, or `{m,n}` quantifier
+/// so PCRE2-style patterns such as `nats.Client{` compile under Rust's regex engine.
+fn escape_lone_braces(pattern: &str) -> Option<String> {
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len() + 4);
+    let mut changed = false;
+    let mut i = 0;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let ch = pattern[i..].chars().next()?;
+        let clen = ch.len_utf8();
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            i += clen;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            i += clen;
+            continue;
+        }
+        if ch == '{' {
+            // Check if this `{` starts a valid quantifier `{d}`, `{d,}`, or `{d,d}`.
+            let rest = &bytes[i + 1..];
+            let mut j = 0;
+            while j < rest.len() && rest[j].is_ascii_digit() {
+                j += 1;
+            }
+            let has_first = j > 0;
+            let mut is_quant = false;
+            if has_first && j < rest.len() {
+                if rest[j] == b'}' {
+                    is_quant = true;
+                } else if rest[j] == b',' {
+                    j += 1;
+                    while j < rest.len() && rest[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j < rest.len() && rest[j] == b'}' {
+                        is_quant = true;
+                    }
+                }
+            }
+            if !is_quant {
+                out.push_str("\\{");
+                changed = true;
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += clen;
+    }
+    changed.then_some(out)
+}
+
+/// Escapes regex metacharacters within each `|`-delimited branch so malformed alternations
+/// such as `model.Forward(|.Forward(next` still match literally.
+fn literal_alternation_regex(pattern: &str) -> String {
+    pattern
+        .split('|')
+        .filter(|branch| !branch.is_empty())
+        .map(|branch| {
+            let mut esc = String::with_capacity(branch.len() + 4);
+            for ch in branch.chars() {
+                if matches!(
+                    ch,
+                    '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$'
+                ) {
+                    esc.push('\\');
+                }
+                esc.push(ch);
+            }
+            esc
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// Translates git-style pathspecs and globs into unified ripgrep globs (OR-unioned across positive rules)
@@ -106,7 +199,11 @@ pub(crate) fn translate_file_patterns(root: &Path, patterns: &[String]) -> Trans
 
     for raw in patterns {
         let p = raw.trim().replace('\\', "/");
-        if p.is_empty() || p.split('/').any(|seg| seg == "..") {
+        if p.is_empty()
+            || p.contains('\n')
+            || p.contains('"')
+            || p.split('/').any(|seg| seg == "..")
+        {
             continue;
         }
         if let Some(rest) = p
@@ -118,15 +215,17 @@ pub(crate) fn translate_file_patterns(root: &Path, patterns: &[String]) -> Trans
             if rest.is_empty() {
                 continue;
             }
-            let normalized = if rest.ends_with('/') {
-                format!("{rest}**")
+            let variants = if rest.ends_with('/') {
+                vec![format!("{rest}**")]
             } else if root.join(rest).is_dir() {
-                format!("{rest}/**")
+                vec![format!("{rest}/**")]
             } else {
-                normalize_git_dir_wildcards(rest)
+                expand_git_glob_variants(rest)
             };
-            rg_globs.push(format!("!{normalized}"));
-            glob_rules.push(GlobRule::from(format!("!{normalized}")));
+            for normalized in variants {
+                rg_globs.push(format!("!{normalized}"));
+                glob_rules.push(GlobRule::from(format!("!{normalized}")));
+            }
             continue;
         }
 
@@ -137,9 +236,10 @@ pub(crate) fn translate_file_patterns(root: &Path, patterns: &[String]) -> Trans
         let has_glob_meta = clean.contains(['*', '?', '[', '{']);
         if has_glob_meta {
             has_positive_glob = true;
-            let normalized = normalize_git_dir_wildcards(clean);
-            rg_globs.push(normalized.clone());
-            glob_rules.push(GlobRule::from(normalized));
+            for normalized in expand_git_glob_variants(clean) {
+                rg_globs.push(normalized.clone());
+                glob_rules.push(GlobRule::from(normalized));
+            }
         } else if clean.ends_with('/') {
             let trimmed = clean.trim_end_matches('/');
             if !trimmed.is_empty() {
@@ -315,6 +415,10 @@ pub(crate) async fn execute(
     let candidate_symbol = extract_candidate_symbol(&query, input.regex);
 
     // Stage 1: Native Rust ripgrep search (wide candidate pool, unified OR globs).
+    // If regex parsing fails on PCRE2-style unescaped `{` or literal `foo(`, auto-recover
+    // rather than wasting a review turn on a syntax error.
+    let mut effective_regex = input.regex;
+    let mut regex_fallback_note: Option<&'static str> = None;
     let rg_res = run_rg(
         engine,
         &context,
@@ -329,7 +433,74 @@ pub(crate) async fn execute(
 
     let rg_reply = match rg_res {
         Ok(reply) => reply,
-        Err(error) => return Ok(error_result(&error)),
+        Err(error) => {
+            if input.regex && error.to_string().to_lowercase().contains("regex") {
+                let mut recovered = None;
+                if let Some(fixed) = escape_lone_braces(&query)
+                    && let Ok(reply) = run_rg(
+                        engine,
+                        &context,
+                        &root,
+                        &fixed,
+                        input.case_sensitive,
+                        true,
+                        translated.rg_globs.clone(),
+                        MAX_RG_CANDIDATES,
+                    )
+                    .await
+                {
+                    recovered = Some(reply);
+                }
+                if recovered.is_none() && query.contains('|') {
+                    let alt = literal_alternation_regex(&query);
+                    if !alt.is_empty()
+                        && let Ok(reply) = run_rg(
+                            engine,
+                            &context,
+                            &root,
+                            &alt,
+                            input.case_sensitive,
+                            true,
+                            translated.rg_globs.clone(),
+                            MAX_RG_CANDIDATES,
+                        )
+                        .await
+                    {
+                        regex_fallback_note =
+                            Some("[Note: invalid regex pattern; retried alternation branches literally]\n");
+                        recovered = Some(reply);
+                    }
+                }
+                if recovered.is_none()
+                    && !query.contains('|')
+                    && let Ok(reply) = run_rg(
+                        engine,
+                        &context,
+                        &root,
+                        &query,
+                        input.case_sensitive,
+                        false,
+                        translated.rg_globs.clone(),
+                        MAX_RG_CANDIDATES,
+                    )
+                    .await
+                {
+                    effective_regex = false;
+                    regex_fallback_note =
+                        Some("[Note: invalid regex pattern; retried as literal text]\n");
+                    recovered = Some(reply);
+                }
+                if let Some(reply) = recovered {
+                    reply
+                } else {
+                    return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
+                        "Error: invalid regular expression '{query}': {error}; escape literal '(' as '\\(' or set use_perl_regexp=false to search literally."
+                    ))]));
+                }
+            } else {
+                return Ok(error_result(&error));
+            }
+        }
     };
 
     let rg_file_count = rg_reply
@@ -374,32 +545,68 @@ pub(crate) async fn execute(
                     boosted_files.insert(m.symbol.file_path.clone());
                 }
                 format_definition_header(&mut header, &prod_matches);
-                let is_callable = prod_matches.iter().any(|m| {
-                    matches!(m.symbol_kind.as_deref(), Some("function" | "class"))
-                });
-                if input.include_graph && is_callable {
-                    let caller_req = RelationshipOptions {
-                        root: Some(root.clone()),
-                        symbol: sym.clone(),
-                        globs: translated.glob_rules.clone(),
-                        limit: Some(MAX_CALLERS_IN_HEADER),
-                        ..RelationshipOptions::default()
-                    };
-                    let caller_res = request::run(&context, |_, signal| {
-                        let mut req = caller_req.clone();
-                        req.signal = Some(signal);
-                        let eng = Arc::clone(engine);
-                        let ops = Arc::clone(index_ops);
-                        async move { ops.relationships(&eng, Direction::In, req).await }
-                    })
-                    .await;
-                    if let Ok(rel_result) = caller_res {
-                        format_callers_header(
-                            &mut header,
-                            &rel_result,
-                            prioritize_prod,
-                            &mut boosted_files,
-                        );
+                if input.include_graph {
+                    let has_function = prod_matches
+                        .iter()
+                        .any(|m| m.symbol_kind.as_deref() == Some("function"));
+                    let has_type = prod_matches.iter().any(|m| {
+                        matches!(
+                            m.symbol_kind.as_deref(),
+                            Some("class" | "interface" | "enum")
+                        )
+                    });
+                    if has_function {
+                        let caller_req = RelationshipOptions {
+                            root: Some(root.clone()),
+                            symbol: sym.clone(),
+                            globs: translated.glob_rules.clone(),
+                            kinds: Some(vec![GraphEdgeKind::Calls]),
+                            limit: Some(CALLER_CANDIDATE_LIMIT),
+                            ..RelationshipOptions::default()
+                        };
+                        let caller_res = request::run(&context, |_, signal| {
+                            let mut req = caller_req.clone();
+                            req.signal = Some(signal);
+                            let eng = Arc::clone(engine);
+                            let ops = Arc::clone(index_ops);
+                            async move { ops.relationships(&eng, Direction::In, req).await }
+                        })
+                        .await;
+                        if let Ok(rel_result) = caller_res {
+                            format_relationships_header(
+                                &mut header,
+                                "[Resolved Production Callers (call graph)]",
+                                &rel_result,
+                                prioritize_prod,
+                                &mut boosted_files,
+                            );
+                        }
+                    } else if has_type {
+                        let sub_req = RelationshipOptions {
+                            root: Some(root.clone()),
+                            symbol: sym.clone(),
+                            globs: translated.glob_rules.clone(),
+                            kinds: Some(vec![GraphEdgeKind::Implements, GraphEdgeKind::Extends]),
+                            limit: Some(CALLER_CANDIDATE_LIMIT),
+                            ..RelationshipOptions::default()
+                        };
+                        let sub_res = request::run(&context, |_, signal| {
+                            let mut req = sub_req.clone();
+                            req.signal = Some(signal);
+                            let eng = Arc::clone(engine);
+                            let ops = Arc::clone(index_ops);
+                            async move { ops.relationships(&eng, Direction::In, req).await }
+                        })
+                        .await;
+                        if let Ok(rel_result) = sub_res {
+                            format_relationships_header(
+                                &mut header,
+                                "[Resolved Implementors / Subtypes (graph)]",
+                                &rel_result,
+                                prioritize_prod,
+                                &mut boosted_files,
+                            );
+                        }
                     }
                 }
             } else if def_result.matches.is_empty() {
@@ -412,6 +619,9 @@ pub(crate) async fn execute(
     // displayed matches with their AST enclosing symbols from the index.
     if !rg_reply.items.is_empty() {
         let mut out = String::new();
+        if let Some(note) = regex_fallback_note {
+            out.push_str(note);
+        }
         if !header.is_empty() {
             out.push_str(&header);
             out.push('\n');
@@ -424,7 +634,7 @@ pub(crate) async fn execute(
             &mut out,
             &query,
             input.case_sensitive,
-            input.regex,
+            effective_regex,
             &rg_reply,
             prioritize_prod,
             &boosted_files,
@@ -557,7 +767,7 @@ async fn run_rg(
     query: &str,
     case_sensitive: bool,
     regex: bool,
-    globs: Vec<String>,
+    mut globs: Vec<String>,
     limit: usize,
 ) -> Result<ContextResult, zg_engine::EngineError> {
     let mut rg_options = RgOptions::default();
@@ -565,11 +775,17 @@ async fn run_rg(
     rg_options.ignore_case = !case_sensitive;
     rg_options.max_count = Some(if globs.is_empty() { 30 } else { 60 });
 
+    // Include tracked dotfiles/dotdirs (e.g. `.github/workflows/`, `.gitignore`, `.ruff.toml`)
+    // just like `git grep`, while always skipping VCS and index internals.
+    globs.push("!.git/**".to_owned());
+    globs.push("!.zvec-grep/**".to_owned());
+
     let mut req = ContextOptions {
         root: Some(root.to_path_buf()),
         query: Some(query.to_owned()),
         rg: true,
         rg_options,
+        hidden: true,
         globs,
         limit: Some(limit),
         ..ContextOptions::default()
@@ -629,23 +845,36 @@ fn format_definition_header(out: &mut String, selected: &[&DefinitionMatch]) {
     }
 }
 
-fn format_callers_header(
+fn format_relationships_header(
     out: &mut String,
+    title: &str,
     result: &zg_engine::api::relationships::RelationshipResult,
     prioritize_prod: bool,
     boosted_files: &mut HashSet<PathBuf>,
 ) {
-    let mut lines = Vec::new();
+    let mut named_entries = Vec::new();
+    let mut file_level_entries = Vec::new();
+    let mut seen_named: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut seen_file_level: HashSet<PathBuf> = HashSet::new();
+
     for matched in result.matches.iter().take(2) {
         for edge in &matched.edges {
             if prioritize_prod && symbol_path_priority(&edge.file_path) > 1 {
                 continue;
             }
-            boosted_files.insert(edge.file_path.clone());
+            let is_named = edge.symbol.is_some();
             let caller_name = edge
                 .symbol
                 .as_ref()
                 .map_or("(file-level)", |s| s.name.as_str());
+            if is_named {
+                if !seen_named.insert((caller_name.to_owned(), edge.file_path.clone())) {
+                    continue;
+                }
+            } else if !seen_file_level.insert(edge.file_path.clone()) {
+                continue;
+            }
+            boosted_files.insert(edge.file_path.clone());
             let loc = match edge.line {
                 Some(line) => format!("{}:{}", edge.file_path.display(), line),
                 None => edge.file_path.display().to_string(),
@@ -661,18 +890,30 @@ fn format_callers_header(
                     entry.push_str(&format!("    {}\n", sanitize_line(line)));
                 }
             }
-            lines.push(entry);
-            if lines.len() >= MAX_CALLERS_IN_HEADER {
+            if is_named {
+                named_entries.push(entry);
+            } else {
+                file_level_entries.push(entry);
+            }
+            if named_entries.len() >= MAX_CALLERS_IN_HEADER {
                 break;
             }
         }
-        if lines.len() >= MAX_CALLERS_IN_HEADER {
+        if named_entries.len() >= MAX_CALLERS_IN_HEADER {
             break;
         }
     }
-    if !lines.is_empty() {
-        out.push_str("[Resolved Production Callers (call graph)]\n");
-        for l in lines {
+
+    // Prefer named callers/implementors; fall back to deduplicated file-level sites only when needed.
+    let chosen: Vec<String> = named_entries
+        .into_iter()
+        .chain(file_level_entries)
+        .take(MAX_CALLERS_IN_HEADER)
+        .collect();
+    if !chosen.is_empty() {
+        out.push_str(title);
+        out.push('\n');
+        for l in chosen {
             out.push_str(&l);
         }
     }
@@ -743,13 +984,13 @@ async fn format_rg_matches_enriched(
 
     let total_files = ordered.len();
     // Adaptive per-file cap prevents dropping matches in focused 1-3 file searches
-    // while keeping broad workspace-wide searches balanced across files.
-    let per_file_cap = if total_files <= 3 {
-        max_matches
+    // while keeping broad workspace-wide searches balanced across files without aggressive recall loss.
+    let (effective_max_matches, per_file_cap, effective_max_bytes) = if total_files <= 3 {
+        (max_matches, max_matches, max_bytes)
     } else if total_files <= 10 {
-        25
+        (max_matches, 25, max_bytes)
     } else {
-        12
+        (max_matches, 12, max_bytes)
     };
 
     // Pass 1: Select the exact rows that fit within match and byte budgets.
@@ -759,28 +1000,28 @@ async fn format_rg_matches_enriched(
     let mut truncated = false;
 
     for (path, rows) in ordered {
-        if planned_matches >= max_matches || planned_bytes >= max_bytes {
+        if planned_matches >= effective_max_matches || planned_bytes >= effective_max_bytes {
             truncated = true;
             break;
         }
         let header_est = path.as_os_str().len() + 12;
-        if planned_bytes + header_est > max_bytes && planned_matches > 0 {
+        if planned_bytes + header_est > effective_max_bytes && planned_matches > 0 {
             truncated = true;
             break;
         }
         planned_bytes += header_est;
         let mut chosen_rows = Vec::new();
         for (line_no, content) in rows {
-            if planned_matches >= max_matches
+            if planned_matches >= effective_max_matches
                 || chosen_rows.len() >= per_file_cap
-                || planned_bytes >= max_bytes
+                || planned_bytes >= effective_max_bytes
             {
                 truncated = true;
                 break;
             }
             let clean = sanitize_line(&content);
             let row_est = clean.len() + 14;
-            if planned_bytes + row_est > max_bytes && planned_matches > 0 {
+            if planned_bytes + row_est > effective_max_bytes && planned_matches > 0 {
                 truncated = true;
                 break;
             }
@@ -819,17 +1060,23 @@ async fn format_rg_matches_enriched(
     };
 
     // Pass 3: Render with compact `[in Scope::func]` subheaders whenever enclosing symbol changes.
+    // Reset `last_sym` whenever a line has no enclosing symbol (e.g. a new declaration header) so
+    // subsequent declarations are never visually mis-grouped under the previous function.
     let mut shown_matches = 0usize;
     for (path, rows) in selected {
         out.push_str(&format!("\nFile: {}\n", path.display()));
         let mut last_sym: Option<&str> = None;
         for (line_no, clean) in rows {
-            if let Some(ln) = line_no
-                && let Some(sym) = enclosing.get(&(path.clone(), ln))
-                && last_sym != Some(sym.as_str())
-            {
-                out.push_str(&format!("[in {sym}]\n"));
-                last_sym = Some(sym.as_str());
+            match line_no.and_then(|ln| enclosing.get(&(path.clone(), ln))) {
+                Some(sym) => {
+                    if last_sym != Some(sym.as_str()) {
+                        out.push_str(&format!("[in {sym}]\n"));
+                        last_sym = Some(sym.as_str());
+                    }
+                }
+                None => {
+                    last_sym = None;
+                }
             }
             match line_no {
                 Some(ln) => out.push_str(&format!("{ln}|{clean}\n")),
@@ -903,6 +1150,7 @@ mod tests {
                 "CMakeLists.txt".into(),
                 "*/config.h.in".into(),
                 "src/*/foo.h".into(),
+                "pkg/sub/*.java".into(),
                 ":(exclude)*_test.go".into(),
                 "src/pkg/".into(),
                 ":!vendor/".into(),
@@ -915,6 +1163,8 @@ mod tests {
                 "CMakeLists.txt",
                 "**/config.h.in",
                 "src/**/foo.h",
+                "pkg/sub/*.java",
+                "pkg/sub/**/*.java",
                 "!*_test.go",
                 "src/pkg/**",
                 "!vendor/**"
@@ -925,6 +1175,19 @@ mod tests {
         let missing =
             translate_file_patterns(dir.path(), &["src/nonexistent/foo.cpp".into()]);
         assert!(missing.all_literal_paths_missing);
+    }
+
+    #[test]
+    fn recovers_pcre_lone_braces_and_literal_alternations() {
+        assert_eq!(
+            escape_lone_braces("nats.NewNatsStore|nats.Client{|NewNATS").as_deref(),
+            Some("nats.NewNatsStore|nats.Client\\{|NewNATS")
+        );
+        assert_eq!(escape_lone_braces("foo{1,3}|bar{2}"), None);
+        assert_eq!(
+            literal_alternation_regex("model.Forward(|.Forward(next"),
+            "model\\.Forward\\(|\\.Forward\\(next"
+        );
     }
 
     #[test]
