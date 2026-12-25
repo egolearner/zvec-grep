@@ -34,8 +34,13 @@ impl Fixture {
                 ),
                 registrations: BTreeMap::new(),
                 aliases: WatchAliases::default(),
+                pruned_directories: BTreeSet::new(),
+                included_directories: BTreeSet::new(),
+                control_index: None,
+                prefilter: None,
+                force_recursive_root: false,
             };
-            watcher.refresh(&spec, false).expect("registrations");
+            watcher.refresh(&spec, false, false).expect("registrations");
             watcher
         });
         let close = CancellationToken::new();

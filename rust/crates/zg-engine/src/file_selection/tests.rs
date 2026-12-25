@@ -846,3 +846,158 @@ async fn fixed_index_and_its_symlink_aliases_are_never_source_files() {
             .is_empty()
     );
 }
+
+#[test]
+fn invalid_ignore_file_inside_default_excluded_directory_is_never_opened() {
+    let temporary = tempfile::tempdir().expect("fixture");
+    let root = temporary.path();
+    fs::create_dir_all(root.join("node_modules/pkg/sub")).expect("node_modules subtree");
+    // Write invalid UTF-8 to a nested ignore file inside an already-excluded ancestor.
+    fs::write(root.join("node_modules/.rgignore"), [0xff, 0xfe, 0x00]).expect("invalid ignore");
+    let output = root.join("node_modules/pkg/sub/output.js");
+    fs::write(&output, "export const x = 1;\n").expect("output");
+
+    let policy = make_policy(root, &[], &ScanRules::default()).expect("policy");
+    assert!(
+        !policy
+            .can_descend(&root.join("node_modules/pkg/sub"))
+            .expect("must stop at excluded ancestor before reading invalid ignore")
+    );
+    assert!(
+        !policy
+            .includes_file(&output)
+            .expect("must reject file inside excluded ancestor without reading invalid ignore")
+    );
+}
+
+#[test]
+fn scan_policy_reports_implicit_control_files_only_when_default_ignores_are_enabled() {
+    let temporary = tempfile::tempdir().expect("fixture");
+    let root = temporary.path();
+    let explicit_rules = root.join("custom.ignore");
+    write(root, "custom.ignore", "ignored.rs\n");
+
+    let enabled = make_policy(root, &[], &ScanRules::default()).expect("default policy");
+    for name in [".gitignore", ".ignore", ".rgignore"] {
+        assert!(enabled.is_implicit_control_file(&root.join(name)));
+        assert!(enabled.is_implicit_control_file(&root.join("src").join(name)));
+    }
+    assert!(!enabled.is_implicit_control_file(&root.join("src/main.rs")));
+    assert!(!enabled.is_implicit_control_file(&root.join("src/.zgignore")));
+    assert!(!enabled.is_implicit_control_file(&PathBuf::from("/outside/.gitignore")));
+
+    let disabled_rules = ScanRulesUpdate {
+        use_default_ignores: Some(false),
+        ignore_files: Some(vec![explicit_rules.clone()]),
+        ..Default::default()
+    }
+    .apply(&ScanRules::default())
+    .expect("disabled rules");
+    let disabled = make_policy(root, &[], &disabled_rules).expect("disabled policy");
+    for name in [".gitignore", ".ignore", ".rgignore"] {
+        assert!(!disabled.is_implicit_control_file(&root.join(name)));
+        assert!(!disabled.is_implicit_control_file(&root.join("src").join(name)));
+    }
+    assert!(
+        disabled
+            .control_paths()
+            .contains(&fs::canonicalize(&explicit_rules).expect("canonical explicit"))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macos_watcher_with_scan_policy_observes_nested_ignore_symlinks_and_ignores_corrupt_excluded_rules()
+ {
+    use std::time::Duration;
+    use zg_host_native::{
+        NativeWatcherConfig, NativeWatcherFactory, TaskControl, WatchRequest, WorkspaceChange,
+        WorkspaceWatcherFactoryPort,
+    };
+
+    let temporary = tempfile::tempdir().expect("fixture");
+    let base = fs::canonicalize(temporary.path()).expect("canonical fixture");
+    let root = base.join("workspace");
+    fs::create_dir_all(root.join("src")).expect("src");
+    fs::create_dir_all(root.join("node_modules/pkg/sub")).expect("node_modules");
+    fs::write(root.join("node_modules/.rgignore"), [0xff, 0xfe, 0x00]).expect("corrupt ignore");
+    let external_rules = base.join("external/rules");
+    fs::create_dir_all(external_rules.parent().expect("parent")).expect("external dir");
+    fs::write(&external_rules, "generated.rs\n").expect("external rules");
+    std::os::unix::fs::symlink(&external_rules, root.join("src/.gitignore"))
+        .expect("nested ignore symlink");
+    write(&root, "src/generated.rs", "fn gen() {}\n");
+
+    let spec = ScanPolicy::root_spec(&root, &ScanRules::default(), false).expect("root spec");
+    assert!(!spec.follow);
+    let factory = NativeWatcherFactory::default().with_config(NativeWatcherConfig {
+        debounce: Duration::from_millis(20),
+        max_wait: Duration::from_millis(80),
+        reconcile_interval: None,
+        resume_check_interval: None,
+        ..NativeWatcherConfig::default()
+    });
+    let control = TaskControl::default();
+    let session = factory
+        .watch(&WatchRequest { root: spec }, &control)
+        .await
+        .expect("watch session");
+    assert!(session.registration_intact());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Modifying files inside node_modules (which contains a corrupt .rgignore)
+    // must not fail the watcher or break registration.
+    fs::write(root.join("node_modules/pkg/sub/output.js"), "updated").expect("noise");
+    // Editing the external target of src/.gitignore must emit a rescan even with follow=false.
+    fs::write(&external_rules, "").expect("edit external ignore target");
+
+    let covers_src = |change: &WorkspaceChange| match change {
+        WorkspaceChange::Rescan => true,
+        WorkspaceChange::RescanDirectory(path) => {
+            path.as_os_str().is_empty() || path == Path::new("src")
+        }
+        _ => false,
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = session.next_changes(&control).await.expect("batch");
+            if batch.changes.iter().any(covers_src) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("nested external ignore symlink change observed");
+    assert!(
+        session.registration_intact(),
+        "corrupt ignore inside node_modules must not degrade watcher registration"
+    );
+
+    // Refresh registrations via flush() (which invalidates ScanPolicy) and
+    // explicitly drain its reconciliation Rescan before re-editing external_rules.
+    session.flush().await.expect("flush and refresh");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = session.next_changes(&control).await.expect("flush batch");
+            if batch.changes.contains(&WorkspaceChange::Rescan) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("drain flush reconciliation rescan");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fs::write(&external_rules, "generated.rs\n").expect("re-edit external ignore target");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = session.next_changes(&control).await.expect("batch");
+            if batch.changes.iter().any(covers_src) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("nested external ignore symlink change observed after refresh");
+    assert!(session.registration_intact());
+    session.close().await.expect("close");
+}

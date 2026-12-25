@@ -731,3 +731,159 @@ async fn watcher_observes_markers_in_rejected_subtrees_and_updates_the_watch_sco
     session.close().await?;
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macos_native_watcher_handles_more_than_4096_directories_and_filters_excluded_removals()
+-> TestResult {
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path().canonicalize()?.join("workspace");
+    fs::create_dir(&root)?;
+    for index in 0..4_200 {
+        fs::create_dir(root.join(format!("dir-{index:04}")))?;
+    }
+    let blocked = root.join("blocked/deep");
+    fs::create_dir_all(&blocked)?;
+    let noise = blocked.join("temp.lock");
+    fs::write(&noise, "initial")?;
+
+    let factory = NativeWatcherFactory::default().with_config(NativeWatcherConfig {
+        debounce: Duration::from_millis(20),
+        max_wait: Duration::from_millis(80),
+        reconcile_interval: None,
+        resume_check_interval: None,
+        ..NativeWatcherConfig::default()
+    });
+    let control = TaskControl::default();
+    let session = factory
+        .watch(
+            &WatchRequest {
+                root: RootSpec::new(root.clone(), Arc::new(BlockSubtree(root.join("blocked")))),
+            },
+            &control,
+        )
+        .await?;
+    assert!(
+        session.registration_intact(),
+        "4,200-directory registration must succeed without fallback"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Removals inside an excluded subtree must not emit watch changes.
+    fs::remove_file(&noise)?;
+    fs::write(blocked.join("other.tmp"), "ignored")?;
+    let target = root.join("dir-4199/live.rs");
+    fs::write(&target, "fn live() {}\n")?;
+
+    let expected = WorkspaceChange::Upsert(PathBuf::from("dir-4199/live.rs"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let batch = session.next_changes(&control).await?;
+            assert!(
+                !batch.changes.contains(&WorkspaceChange::Rescan),
+                "4,200-directory test must not pass via fallback Rescan: {:?}",
+                batch.changes
+            );
+            assert!(
+                !batch.changes.iter().any(|change| match change {
+                    WorkspaceChange::Upsert(path)
+                    | WorkspaceChange::Delete(path)
+                    | WorkspaceChange::RescanDirectory(path)
+                    | WorkspaceChange::DeletePrefix(path) => path.starts_with("blocked"),
+                    WorkspaceChange::Rescan => false,
+                }),
+                "unexpected excluded change: {:?}",
+                batch.changes
+            );
+            if batch.changes.contains(&expected) {
+                return Ok::<_, HostError>(());
+            }
+        }
+    })
+    .await??;
+    assert!(session.registration_intact());
+    session.close().await?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macos_excluded_subtree_burst_does_not_overflow_raw_queue_into_rescan() -> TestResult {
+    #[derive(Debug)]
+    struct BlockNamed(&'static str);
+    impl PathPolicy for BlockNamed {
+        fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+            Ok(!path
+                .components()
+                .any(|component| component.as_os_str() == self.0))
+        }
+        fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+            self.includes_file(path)
+        }
+    }
+
+    for follow in [false, true] {
+        let temporary = tempfile::tempdir()?;
+        let base = temporary.path().canonicalize()?;
+        let root = base.join("workspace");
+        let blocked = root.join("blocked/deep");
+        fs::create_dir_all(&blocked)?;
+        let external = base.join("external-lib");
+        let external_blocked = external.join("blocked/deep");
+        if follow {
+            fs::create_dir_all(&external_blocked)?;
+            std::os::unix::fs::symlink(&external, root.join("lib"))?;
+        }
+        let tracked = root.join("tracked.rs");
+        fs::write(&tracked, "fn before() {}\n")?;
+
+        let factory = NativeWatcherFactory::default().with_config(NativeWatcherConfig {
+            debounce: Duration::from_millis(30),
+            max_wait: Duration::from_millis(120),
+            // Intentionally tiny queue: if excluded subtree events entered the raw
+            // queue, writing and removing 100 files below would overflow into Rescan.
+            raw_event_capacity: 8,
+            reconcile_interval: None,
+            resume_check_interval: None,
+            ..NativeWatcherConfig::default()
+        });
+        let control = TaskControl::default();
+        let mut spec = RootSpec::new(root.clone(), Arc::new(BlockNamed("blocked")));
+        spec.follow = follow;
+        let session = factory
+            .watch(&WatchRequest { root: spec }, &control)
+            .await?;
+        assert!(session.registration_intact());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for index in 0..100 {
+            let file = blocked.join(format!("artifact-{index}.tmp"));
+            fs::write(&file, "noise")?;
+            fs::remove_file(&file)?;
+            if follow {
+                let external_file = external_blocked.join(format!("ext-{index}.tmp"));
+                fs::write(&external_file, "noise")?;
+                fs::remove_file(&external_file)?;
+            }
+        }
+        fs::write(&tracked, "fn after() {}\n")?;
+
+        let expected = WorkspaceChange::Upsert(PathBuf::from("tracked.rs"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let batch = session.next_changes(&control).await?;
+                assert!(
+                    !batch.changes.contains(&WorkspaceChange::Rescan),
+                    "excluded subtree burst (follow={follow}) overflowed raw queue into Rescan: {:?}",
+                    batch.changes
+                );
+                if batch.changes.contains(&expected) {
+                    return Ok::<_, HostError>(());
+                }
+            }
+        })
+        .await??;
+        session.close().await?;
+    }
+    Ok(())
+}

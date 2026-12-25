@@ -13,12 +13,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use super::{IndexStore, StoreState, graph_disabled, graph_error};
 use crate::{
     EngineError, EngineResult,
-    domain::{FileFormat, FileId, SymbolType, formats_for_path},
+    domain::{FileFormat, FileId, FileIndexStatus, FileRecord, SymbolType, formats_for_path},
     storage::{
         graph::{
             DeclaredBinding, EntityRecord, ImportReference, NameIndexEntry, PendingRefPage,
@@ -1098,6 +1099,19 @@ impl IndexStore {
         })
     }
 
+    /// Refreshes `snapshot.imports` from committed `resolved` import edges
+    /// without re-reading canonical symbols from zvec. Called between
+    /// convergence passes so subsequent passes observe newly resolved import
+    /// scopes identically to a follow-up sweep.
+    pub(crate) fn refresh_snapshot_imports(
+        &self,
+        snapshot: &mut ResolutionSnapshot,
+    ) -> EngineResult<()> {
+        snapshot.imports =
+            self.read(|state| import_scopes(state, &snapshot.owners, &snapshot.paths.indexed))?;
+        Ok(())
+    }
+
     /// Read one bounded page, hiding refs whose source file is not Indexed.
     /// A filtered-out page may be empty while `next_cursor` still advances.
     /// Visibility is answered from the sweep's snapshot: the caller's
@@ -1283,14 +1297,76 @@ impl IndexStore {
         self.read(|state| graph(state)?.resolver_state(key).map_err(graph_error))
     }
 
-    /// Persists one resolver-owned state entry across sweeps.
-    pub(crate) fn set_resolver_state(&self, key: &str, value: &str) -> EngineResult<()> {
+    /// Returns whether a full resolution sweep has completed since the most
+    /// recent graph mutation, canonical file-store change, or requeue.
+    pub(crate) fn has_completed_sweep(
+        &self,
+        cached_files_digest: Option<&str>,
+        signal: Option<&CancellationToken>,
+    ) -> EngineResult<bool> {
+        self.read(|state| {
+            let Ok(graph) = state.graph.as_ref() else {
+                return Ok(true);
+            };
+            let computed;
+            let files_digest = if let Some(digest) = cached_files_digest {
+                digest
+            } else {
+                computed = files_watermark_digest(&state.files.list()?, signal)?;
+                computed.as_str()
+            };
+            graph
+                .has_completed_sweep_with_files_digest(files_digest)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Persists that a full resolution sweep finished for the current graph
+    /// and canonical file-store state, atomically updating or clearing one
+    /// companion resolver-state entry.
+    pub(crate) fn mark_sweep_complete_with_state(
+        &self,
+        companion: Option<(&str, Option<&str>)>,
+        signal: Option<&CancellationToken>,
+    ) -> EngineResult<()> {
+        self.write(|state| {
+            let files_digest = files_watermark_digest(&state.files.list()?, signal)?;
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph
+                .mark_sweep_complete_with_state(&files_digest, companion)
+                .map_err(graph_error)
+        })
+    }
+
+    /// Removes the sweep-completion marker so an interrupted sweep always
+    /// resumes on the next pass.
+    pub(crate) fn clear_sweep_complete(&self) -> EngineResult<()> {
+        self.write(|state| {
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph.clear_sweep_complete().map_err(graph_error)
+        })
+    }
+
+    /// Atomically updates a language layout fingerprint, invalidates
+    /// `sweep_complete`, and optionally requeues resolved/failed references for
+    /// `language`.
+    pub(crate) fn update_language_layout_state(
+        &self,
+        language: &str,
+        key: &str,
+        value: &str,
+        requeue_language: bool,
+    ) -> EngineResult<usize> {
         self.write(|state| {
             state
                 .graph
                 .as_mut()
                 .map_err(|_| graph_disabled())?
-                .set_resolver_state(key, value)
+                .update_language_layout_state(language, key, value, requeue_language)
                 .map_err(graph_error)
         })
     }
@@ -1306,19 +1382,60 @@ impl IndexStore {
                 .map_err(graph_error)
         })
     }
+}
 
-    /// Requeues every resolved or failed reference for `language`.
-    pub(crate) fn requeue_language_resolutions(&self, language: &str) -> EngineResult<usize> {
-        self.write(|state| {
-            state
-                .graph
-                .as_mut()
-                .map_err(|_| graph_disabled())?
-                .requeue_language_resolutions(language)
-                .map_err(graph_error)
-        })
+fn check_cancelled(signal: Option<&CancellationToken>) -> EngineResult<()> {
+    if signal.is_some_and(CancellationToken::is_cancelled) {
+        Err(EngineError::cancelled("indexing was cancelled"))
+    } else {
+        Ok(())
     }
+}
 
+/// Computes a deterministic SHA-256 digest over canonical file-store state
+/// (file id, normalized path, indexing status, entity count, and content hash)
+/// so an older binary replacing or clearing a file without emitting graph
+/// edges or `zg_stale_names` still invalidates `sweep_complete`.
+pub(crate) fn files_watermark_digest(
+    files: &[FileRecord],
+    signal: Option<&CancellationToken>,
+) -> EngineResult<String> {
+    check_cancelled(signal)?;
+    let mut ordered: Vec<&FileRecord> = files.iter().collect();
+    ordered.sort_by_key(|file| file.id().get());
+    let mut hasher = Sha256::new();
+    for file in ordered {
+        check_cancelled(signal)?;
+        hasher.update(file.id().get().to_le_bytes());
+        let path = file
+            .relative_path()
+            .as_path()
+            .to_string_lossy()
+            .replace('\\', "/");
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        let (status_tag, entity_count): (u8, u64) = match file.index_status() {
+            FileIndexStatus::NotIndexed => (0, 0),
+            FileIndexStatus::Indexed { entity_count, .. } => (1, *entity_count),
+            FileIndexStatus::Skipped => (2, 0),
+            FileIndexStatus::Deleting => (3, 0),
+            FileIndexStatus::Failed { .. } => (4, 0),
+        };
+        hasher.update([status_tag]);
+        hasher.update(entity_count.to_le_bytes());
+        match file.snapshot().content_hash.as_deref() {
+            Some(hash) => {
+                hasher.update([1_u8]);
+                hasher.update((hash.len() as u64).to_le_bytes());
+                hasher.update(hash.as_bytes());
+            }
+            None => hasher.update([0_u8]),
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+impl IndexStore {
     /// Terminate pending references whose specifier addresses no workspace
     /// module. Only visible rows change, so hidden files stay queued.
     pub(crate) fn apply_failures(

@@ -40,7 +40,7 @@ use crate::domain::model::EmbeddingModelInfo;
 mod read_view;
 mod resolution;
 pub(crate) use read_view::ReadView;
-pub(crate) use resolution::ResolutionSnapshot;
+pub(crate) use resolution::{ResolutionSnapshot, files_watermark_digest};
 
 type StoreRegistry = Mutex<HashMap<PathBuf, Weak<SharedStore>>>;
 static STORES: OnceLock<StoreRegistry> = OnceLock::new();
@@ -551,6 +551,19 @@ impl IndexStore {
                 return Ok(0);
             };
             graph.requeue_stale_resolutions().map_err(graph_error)
+        })
+    }
+
+    /// Clears recorded stale-resolution evidence without requeuing edges.
+    ///
+    /// Used after a full build or rebuild where every graph edge is already
+    /// freshly queued as `pending`.
+    pub(crate) fn clear_stale_resolutions(&self) -> EngineResult<()> {
+        self.write(|state| {
+            let Ok(graph) = state.graph.as_mut() else {
+                return Ok(());
+            };
+            graph.clear_stale_resolutions().map_err(graph_error)
         })
     }
 

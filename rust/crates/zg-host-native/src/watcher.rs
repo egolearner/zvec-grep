@@ -12,8 +12,8 @@ use std::{
 
 use async_trait::async_trait;
 use notify::{
-    Config as NotifyConfig, Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode,
-    Watcher,
+    Config as NotifyConfig, Event, EventKind, PathsMut, PollWatcher, RecommendedWatcher,
+    RecursiveMode, Watcher,
     event::{ModifyKind, RemoveKind, RenameMode},
 };
 use tokio::{
@@ -499,23 +499,11 @@ async fn watch_loop(mut state: WatchLoop) {
                         let watcher = state.watcher.take();
                         let result = tokio::task::spawn_blocking(move || {
                             let mut watcher = watcher;
-                            let events = watcher.as_ref().map_or_else(|| vec![event.clone()], |watcher| watcher.aliases.translated_events(&event));
-                            let result = events.iter().try_fold(NormalizedEvent { changes: Vec::new(), refresh_registration: false }, |mut combined, translated| {
-                                let normalized = normalize_event(&root, root_is_file, translated)?;
-                                combined.changes.extend(normalized.changes);
-                                combined.refresh_registration |= normalized.refresh_registration;
-                                Ok::<_, HostError>(combined)
-                            });
-                            let result = result.and_then(|normalized| {
-                                if let Some(watcher) = &mut watcher
-                                    && (normalized.refresh_registration || watcher.registered_path_changed(&event)) {
-                                    root.policy.invalidate()?;
-                                    watcher.refresh(&root, root_is_file)?;
-                                }
-                                Ok(normalized.changes)
-                            });
+                            let result =
+                                process_raw_event(&mut watcher, &root, root_is_file, &event);
                             (watcher, result)
-                        }).await;
+                        })
+                        .await;
                         match result {
                             Ok((watcher, Ok(event_changes))) => {
                                 state.watcher = watcher;
@@ -607,7 +595,7 @@ async fn refresh_watcher(state: &mut WatchLoop) -> Result<(), HostError> {
         let result = root
             .policy
             .invalidate()
-            .and_then(|()| watcher.refresh(&root, root_is_file));
+            .and_then(|()| watcher.refresh(&root, root_is_file, false).map(|_| ()));
         (watcher, result)
     })
     .await
@@ -631,8 +619,18 @@ fn create_watcher(
     let sender = raw_sender.clone();
     let overflowed = Arc::clone(overflowed);
     let overflow_notify = Arc::clone(overflow_notify);
+    let prefilter =
+        (cfg!(target_os = "macos") && poll_interval.is_none() && root.recursive && !root_is_file)
+            .then(|| RecursivePrefilter::new(root));
+    let callback_prefilter = prefilter.clone();
     let handler = move |event| {
-        enqueue_event(event, &sender, &overflowed, &overflow_notify);
+        enqueue_event(
+            event,
+            &sender,
+            &overflowed,
+            &overflow_notify,
+            callback_prefilter.as_ref(),
+        );
     };
     let backend = if let Some(interval) = poll_interval {
         WatchBackend::Poll(
@@ -657,9 +655,287 @@ fn create_watcher(
         backend,
         registrations: BTreeMap::new(),
         aliases: WatchAliases::default(),
+        pruned_directories: BTreeSet::new(),
+        included_directories: BTreeSet::new(),
+        control_index: None,
+        prefilter,
+        #[cfg(test)]
+        force_recursive_root: false,
     };
-    watcher.refresh(root, root_is_file)?;
+    watcher.refresh(root, root_is_file, false)?;
     Ok(watcher)
+}
+
+/// Pure-memory prefilter evaluated on the native callback thread without disk
+/// I/O or policy locks. Refreshed whenever a recursive watch plan commits.
+#[derive(Clone, Debug)]
+struct RecursivePrefilter {
+    snapshot: Arc<StdMutex<Arc<PrefilterSnapshot>>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ControlPathIndex {
+    /// Maps each configured control path and its resolved physical path to the
+    /// configured control path(s) that produced it.
+    exact: BTreeMap<PathBuf, Vec<PathBuf>>,
+    /// Strict ancestors of every path in `exact`.
+    strict_ancestors: BTreeSet<PathBuf>,
+}
+
+impl ControlPathIndex {
+    fn from_controls(controls: Vec<PathBuf>) -> Self {
+        let mut index = Self::default();
+        for control in controls {
+            let resolved = resolve_missing_path(&control).ok().flatten();
+            index.insert_entry(&control, &control);
+            if let Some(resolved) = resolved {
+                index.insert_entry(&resolved, &control);
+            }
+        }
+        index
+    }
+
+    fn insert_entry(&mut self, key: &Path, control: &Path) {
+        let entry = self.exact.entry(key.to_path_buf()).or_default();
+        if !entry.iter().any(|existing| existing == control) {
+            entry.push(control.to_path_buf());
+        }
+        for ancestor in key.ancestors().skip(1) {
+            self.strict_ancestors.insert(ancestor.to_path_buf());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct PrefilterSnapshot {
+    active: bool,
+    root_path: PathBuf,
+    canonical_root: PathBuf,
+    max_depth: Option<usize>,
+    pruned_directories: BTreeSet<PathBuf>,
+    protected_exact_and_ancestors: BTreeSet<PathBuf>,
+    raw_control_exact: BTreeSet<PathBuf>,
+    raw_control_ancestors: BTreeSet<PathBuf>,
+    directory_aliases: BTreeMap<PathBuf, PathBuf>,
+    file_alias_targets: BTreeSet<PathBuf>,
+}
+
+impl PrefilterSnapshot {
+    fn inactive(root: &RootSpec) -> Self {
+        let canonical_root = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        Self {
+            active: false,
+            root_path: root.path.clone(),
+            canonical_root,
+            max_depth: root.max_depth,
+            pruned_directories: BTreeSet::new(),
+            protected_exact_and_ancestors: BTreeSet::new(),
+            raw_control_exact: BTreeSet::new(),
+            raw_control_ancestors: BTreeSet::new(),
+            directory_aliases: BTreeMap::new(),
+            file_alias_targets: BTreeSet::new(),
+        }
+    }
+
+    fn from_plan(root: &RootSpec, plan: &WatchPlan, control_index: &ControlPathIndex) -> Self {
+        let canonical_root = fs::canonicalize(&root.path).unwrap_or_else(|_| root.path.clone());
+        let mut snapshot = Self {
+            active: true,
+            root_path: root.path.clone(),
+            canonical_root: canonical_root.clone(),
+            max_depth: root.max_depth,
+            pruned_directories: plan.pruned_directories.clone(),
+            protected_exact_and_ancestors: BTreeSet::new(),
+            raw_control_exact: control_index.exact.keys().cloned().collect(),
+            raw_control_ancestors: control_index.strict_ancestors.clone(),
+            directory_aliases: plan.aliases.directories.clone(),
+            file_alias_targets: plan.aliases.files.keys().cloned().collect(),
+        };
+        for control in control_index.exact.keys() {
+            snapshot.protect_path_and_ancestors(control);
+        }
+        for (target, aliases) in &plan.aliases.files {
+            snapshot.protect_path_and_ancestors(target);
+            for alias in aliases {
+                snapshot.protect_path_and_ancestors(alias);
+            }
+        }
+        for (target, alias) in &plan.aliases.directories {
+            // Skip the root identity mapping so root-relative filtering remains active.
+            if target == &canonical_root && alias == &root.path {
+                continue;
+            }
+            snapshot.protect_path_and_ancestors(target);
+            snapshot.protect_path_and_ancestors(alias);
+        }
+        snapshot
+    }
+
+    fn protect_path_and_ancestors(&mut self, raw_path: &Path) {
+        let Some(logical) = self.translate_to_logical(raw_path) else {
+            return;
+        };
+        let mut current = Some(logical.as_path());
+        while let Some(path) = current {
+            if path == self.root_path || !path.starts_with(&self.root_path) {
+                break;
+            }
+            self.protected_exact_and_ancestors
+                .insert(path.to_path_buf());
+            current = path.parent();
+        }
+    }
+
+    fn direct_logical_path(&self, path: &Path) -> Option<PathBuf> {
+        if let Ok(relative) = path.strip_prefix(&self.canonical_root) {
+            return (!relative.as_os_str().is_empty()).then(|| self.root_path.join(relative));
+        }
+        if let Ok(relative) = path.strip_prefix(&self.root_path) {
+            return (!relative.as_os_str().is_empty()).then(|| path.to_path_buf());
+        }
+        None
+    }
+
+    fn translate_to_logical(&self, raw_path: &Path) -> Option<PathBuf> {
+        // Match the longest directory alias target prefix, mirroring
+        // `WatchAliases::translated_events`, so excluded subtrees inside
+        // followed external or internal directory symlinks are pruned too.
+        if let Some((target, alias)) = self
+            .directory_aliases
+            .iter()
+            .filter(|(target, _)| raw_path.starts_with(target))
+            .max_by_key(|(target, _)| target.components().count())
+        {
+            let suffix = raw_path
+                .strip_prefix(target)
+                .expect("matched directory prefix");
+            let translated = alias.join(suffix);
+            let under_root = translated
+                .strip_prefix(&self.root_path)
+                .is_ok_and(|relative| !relative.as_os_str().is_empty());
+            return under_root.then_some(translated);
+        }
+        self.direct_logical_path(raw_path)
+    }
+
+    fn should_drop(&self, event: &Event) -> bool {
+        if !self.active
+            || event.need_rescan()
+            || matches!(event.kind, EventKind::Any | EventKind::Other)
+            || event.paths.is_empty()
+        {
+            return false;
+        }
+        event.paths.iter().all(|raw_path| {
+            // Preserve explicit control paths (including external ones inside
+            // followed symlinked directories) and any alias targets/ancestors
+            // before applying directory-alias translation and subtree pruning.
+            if self.raw_control_exact.contains(raw_path)
+                || self.raw_control_ancestors.contains(raw_path)
+                || self
+                    .file_alias_targets
+                    .iter()
+                    .any(|target| target == raw_path || target.starts_with(raw_path))
+                || self.directory_aliases.keys().any(|target| {
+                    target != &self.canonical_root
+                        && (target == raw_path || target.starts_with(raw_path))
+                })
+            {
+                return false;
+            }
+            let Some(logical) = self.translate_to_logical(raw_path) else {
+                return false;
+            };
+            if self.protected_exact_and_ancestors.contains(&logical) {
+                return false;
+            }
+            // Preserve direct nested repository markers inside a rejected directory
+            // even if a custom policy did not pre-register them in control_paths.
+            if logical.file_name().and_then(std::ffi::OsStr::to_str) == Some(".git")
+                && logical
+                    .parent()
+                    .is_some_and(|parent| self.pruned_directories.contains(parent))
+            {
+                return false;
+            }
+            let Ok(relative) = logical.strip_prefix(&self.root_path) else {
+                return false;
+            };
+            if self
+                .max_depth
+                .is_some_and(|maximum| relative.components().count() > maximum)
+            {
+                return true;
+            }
+            has_pruned_strict_ancestor(&self.root_path, &logical, &self.pruned_directories)
+        })
+    }
+}
+
+impl RecursivePrefilter {
+    fn new(root: &RootSpec) -> Self {
+        Self {
+            snapshot: Arc::new(StdMutex::new(Arc::new(PrefilterSnapshot::inactive(root)))),
+        }
+    }
+
+    fn update_from_plan(
+        &self,
+        root: &RootSpec,
+        plan: &WatchPlan,
+        control_index: &ControlPathIndex,
+    ) {
+        let next = Arc::new(PrefilterSnapshot::from_plan(root, plan, control_index));
+        *self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    fn add_pruned_directory(&self, directory: PathBuf) {
+        let mut guard = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.active || guard.pruned_directories.contains(&directory) {
+            return;
+        }
+        let mut updated = (**guard).clone();
+        updated.pruned_directories.insert(directory);
+        *guard = Arc::new(updated);
+    }
+
+    fn should_drop(&self, event: &Event) -> bool {
+        let snapshot = Arc::clone(
+            &self
+                .snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        snapshot.should_drop(event)
+    }
+}
+
+fn has_pruned_strict_ancestor(
+    root_path: &Path,
+    logical_path: &Path,
+    pruned_directories: &BTreeSet<PathBuf>,
+) -> bool {
+    let mut current = logical_path.parent();
+    while let Some(parent) = current {
+        if parent == root_path || !parent.starts_with(root_path) {
+            break;
+        }
+        if pruned_directories.contains(parent) {
+            return true;
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 fn enqueue_event(
@@ -667,10 +943,19 @@ fn enqueue_event(
     sender: &mpsc::Sender<notify::Result<Event>>,
     overflowed: &AtomicBool,
     overflow_notify: &Notify,
+    prefilter: Option<&RecursivePrefilter>,
 ) {
     // Directory enumeration itself produces access events on Linux. Drop them
     // before they can overflow the queue and trigger another enumeration.
     if matches!(&event, Ok(event) if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan())
+    {
+        return;
+    }
+    // Under a recursive root watch on macOS, drop interior events from
+    // excluded or over-depth subtrees (such as .git, .zvec-grep, or build
+    // outputs) before they can fill the bounded queue and trigger rescans.
+    if let (Ok(raw_event), Some(filter)) = (&event, prefilter)
+        && filter.should_drop(raw_event)
     {
         return;
     }
@@ -686,8 +971,14 @@ fn watcher_error(error: impl std::fmt::Display) -> HostError {
 
 struct NativeWatcher {
     backend: WatchBackend,
-    registrations: BTreeMap<PathBuf, DirectoryIdentity>,
+    registrations: BTreeMap<PathBuf, WatchRegistration>,
     aliases: WatchAliases,
+    pruned_directories: BTreeSet<PathBuf>,
+    included_directories: BTreeSet<PathBuf>,
+    control_index: Option<ControlPathIndex>,
+    prefilter: Option<RecursivePrefilter>,
+    #[cfg(test)]
+    force_recursive_root: bool,
 }
 
 #[derive(Clone, Default)]
@@ -772,12 +1063,38 @@ impl WatchAliases {
 
 #[derive(Default)]
 struct WatchPlan {
-    directories: BTreeSet<PathBuf>,
+    directories: BTreeMap<PathBuf, RecursiveMode>,
     aliases: WatchAliases,
+    pruned_directories: BTreeSet<PathBuf>,
+    included_directories: BTreeSet<PathBuf>,
+}
+
+impl WatchPlan {
+    fn add_directory(&mut self, path: PathBuf, mode: RecursiveMode) {
+        self.directories
+            .entry(path)
+            .and_modify(|existing| {
+                if mode == RecursiveMode::Recursive {
+                    *existing = RecursiveMode::Recursive;
+                }
+            })
+            .or_insert(mode);
+    }
+
+    fn insert_non_recursive(&mut self, path: PathBuf) -> bool {
+        use std::collections::btree_map::Entry;
+        match self.directories.entry(path) {
+            Entry::Vacant(entry) => {
+                entry.insert(RecursiveMode::NonRecursive);
+                true
+            }
+            Entry::Occupied(_) => false,
+        }
+    }
 }
 
 /// Stable directory identity without retaining an extra OS file handle per watch.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 struct DirectoryIdentity {
     #[cfg(unix)]
     device: u64,
@@ -785,6 +1102,12 @@ struct DirectoryIdentity {
     inode: u64,
     #[cfg(not(unix))]
     created: Option<std::time::SystemTime>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct WatchRegistration {
+    identity: DirectoryIdentity,
+    mode: RecursiveMode,
 }
 
 impl DirectoryIdentity {
@@ -809,9 +1132,128 @@ impl DirectoryIdentity {
 enum WatchBackend {
     Recommended(RecommendedWatcher),
     Poll(PollWatcher),
+    #[cfg(test)]
+    Recording(tests::RecordingBackend),
 }
 
+impl WatchBackend {
+    fn paths_mut(&mut self) -> Box<dyn PathsMut + '_> {
+        match self {
+            Self::Recommended(watcher) => watcher.paths_mut(),
+            Self::Poll(watcher) => watcher.paths_mut(),
+            #[cfg(test)]
+            Self::Recording(watcher) => watcher.paths_mut(),
+        }
+    }
+}
+
+enum BatchTarget<'a> {
+    Idle(&'a mut WatchBackend),
+    Active(Box<dyn PathsMut + 'a>),
+    Committed,
+}
+
+impl BatchTarget<'_> {
+    fn paths_mut(&mut self) -> &mut dyn PathsMut {
+        // `FsEventWatcher::paths_mut` stops the stream on creation, so defer
+        // opening the batch until registrations actually change.
+        match std::mem::replace(self, Self::Committed) {
+            Self::Idle(backend) => *self = Self::Active(backend.paths_mut()),
+            Self::Active(paths) => *self = Self::Active(paths),
+            Self::Committed => unreachable!("watch batch already committed"),
+        }
+        match self {
+            Self::Active(paths) => paths.as_mut(),
+            Self::Idle(_) | Self::Committed => unreachable!("watch batch is active"),
+        }
+    }
+
+    fn commit(mut self) -> Result<(), HostError> {
+        if let Self::Active(paths) = std::mem::replace(&mut self, Self::Committed) {
+            paths.commit().map_err(watcher_error)?;
+        }
+        Ok(())
+    }
+}
+
+struct WatchBatch<'a> {
+    target: BatchTarget<'a>,
+    registrations: &'a mut BTreeMap<PathBuf, WatchRegistration>,
+}
+
+impl<'a> WatchBatch<'a> {
+    fn new(
+        backend: &'a mut WatchBackend,
+        registrations: &'a mut BTreeMap<PathBuf, WatchRegistration>,
+    ) -> Self {
+        Self {
+            target: BatchTarget::Idle(backend),
+            registrations,
+        }
+    }
+
+    fn register(&mut self, path: &Path, mode: RecursiveMode) -> Result<bool, HostError> {
+        let Some(metadata) = watch_path_result(path, "inspect directory", fs::metadata(path))?
+        else {
+            return Ok(false);
+        };
+        let registration = WatchRegistration {
+            identity: DirectoryIdentity::from_metadata(&metadata),
+            mode,
+        };
+        if self.registrations.get(path) == Some(&registration) {
+            return Ok(false);
+        }
+        if self.registrations.contains_key(path) {
+            self.unregister(path);
+        }
+        match self.target.paths_mut().add(path, mode) {
+            Ok(()) => {
+                self.registrations.insert(path.to_path_buf(), registration);
+                Ok(true)
+            }
+            Err(_)
+                if fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(watcher_error(format!(
+                "could not watch {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
+    fn unregister(&mut self, path: &Path) {
+        // Removed directories can have already been dropped by the backend.
+        let _ = self.target.paths_mut().remove(path);
+        self.registrations.remove(path);
+    }
+
+    fn commit(self) -> Result<(), HostError> {
+        self.target.commit()
+    }
+}
+
+const MAX_FOLLOW_CONVERGENCE_PASSES: usize = 4;
+
 impl NativeWatcher {
+    const fn uses_recursive_root(&self, root: &RootSpec, root_is_file: bool) -> bool {
+        // macOS FSEvents enforces a 4,096-path stream limit and restarts the
+        // stream on each registration batch. Watching a recursive root directly
+        // avoids registering per-subdirectory watches and relies on the
+        // prefilter snapshot and `normalize_event_with_pruning` to prune
+        // excluded subtrees.
+        #[cfg(test)]
+        if self.force_recursive_root && root.recursive && !root_is_file {
+            return true;
+        }
+        cfg!(target_os = "macos")
+            && matches!(self.backend, WatchBackend::Recommended(_))
+            && root.recursive
+            && !root_is_file
+    }
+
     fn registered_path_changed(&self, event: &Event) -> bool {
         is_topology_event(event.kind)
             && event.paths.iter().any(|path| {
@@ -820,71 +1262,577 @@ impl NativeWatcher {
                         .aliases
                         .directories
                         .iter()
-                        .any(|(target, alias)| target.starts_with(path) || alias == path)
-                    || self
-                        .aliases
-                        .files
-                        .iter()
-                        .any(|(target, aliases)| target.starts_with(path) || aliases.contains(path))
+                        .any(|(target, alias)| target.starts_with(path) || alias.starts_with(path))
+                    || self.aliases.files.iter().any(|(target, aliases)| {
+                        target.starts_with(path)
+                            || aliases.iter().any(|alias| alias.starts_with(path))
+                    })
             })
     }
 
-    fn refresh(&mut self, root: &RootSpec, root_is_file: bool) -> Result<(), HostError> {
-        let desired = watch_directories(root, root_is_file, &mut |path| self.register(path))?;
-        let stale: Vec<_> = self
-            .registrations
-            .keys()
-            .filter(|path| !desired.directories.contains(*path))
-            .cloned()
-            .collect();
-        for path in stale {
-            self.unregister(&path);
+    fn refresh(
+        &mut self,
+        root: &RootSpec,
+        root_is_file: bool,
+        emit_alias_changes: bool,
+    ) -> Result<Vec<WorkspaceChange>, HostError> {
+        if self.uses_recursive_root(root, root_is_file) {
+            return self.refresh_recursive(root, emit_alias_changes);
         }
-        self.aliases = desired.aliases;
-        Ok(())
-    }
-
-    fn unregister(&mut self, path: &Path) {
-        // Removed directories can have already been dropped by the backend.
-        let _ = match &mut self.backend {
-            WatchBackend::Recommended(watcher) => watcher.unwatch(path),
-            WatchBackend::Poll(watcher) => watcher.unwatch(path),
+        let mut batch = WatchBatch::new(&mut self.backend, &mut self.registrations);
+        let desired = match watch_directories(root, root_is_file, &mut |path| {
+            batch
+                .register(path, RecursiveMode::NonRecursive)
+                .map(|_| ())
+        }) {
+            Ok(plan) => plan,
+            Err(error) => {
+                // Ensure any opened `PathsMut` batch resumes the backend stream.
+                let _ = batch.commit();
+                return Err(error);
+            }
         };
-        self.registrations.remove(path);
+        unregister_stale(&mut batch, &desired.directories);
+        batch.commit()?;
+        let desired_control_index = ControlPathIndex::from_controls(root.policy.control_paths());
+        let changes = if emit_alias_changes {
+            alias_transition_changes(
+                root,
+                &self.aliases,
+                &desired.aliases,
+                &desired_control_index,
+            )
+        } else {
+            Vec::new()
+        };
+        self.aliases = desired.aliases;
+        self.control_index = Some(desired_control_index);
+        Ok(changes)
     }
 
-    fn register(&mut self, path: &Path) -> Result<(), HostError> {
-        let Some(metadata) = watch_path_result(path, "inspect directory", fs::metadata(path))?
+    fn refresh_recursive(
+        &mut self,
+        root: &RootSpec,
+        emit_alias_changes: bool,
+    ) -> Result<Vec<WorkspaceChange>, HostError> {
+        let mut changes = Vec::new();
+        let prefilter = self.prefilter.clone();
+        for pass in 0..MAX_FOLLOW_CONVERGENCE_PASSES {
+            if pass > 0 {
+                // Reload cached ignore/marker rules before each verification
+                // pass so rules edited before the new watch started take effect.
+                root.policy.invalidate()?;
+            }
+            let mut batch = WatchBatch::new(&mut self.backend, &mut self.registrations);
+            let mut added_watch = false;
+            let desired = match recursive_watch_plan(root).and_then(|plan| {
+                for (path, mode) in &plan.directories {
+                    let registered = batch.register(path, *mode)?;
+                    if registered {
+                        added_watch = true;
+                    }
+                }
+                Ok(plan)
+            }) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    // Ensure any opened `PathsMut` batch resumes the backend stream.
+                    let _ = batch.commit();
+                    return Err(error);
+                }
+            };
+            unregister_stale(&mut batch, &desired.directories);
+            batch.commit()?;
+            let re_included: Vec<PathBuf> = self
+                .pruned_directories
+                .intersection(&desired.included_directories)
+                .cloned()
+                .collect();
+            let directory_aliases_changed = desired
+                .aliases
+                .directories
+                .iter()
+                .any(|(target, alias)| self.aliases.directories.get(target) != Some(alias));
+            let desired_control_index =
+                ControlPathIndex::from_controls(root.policy.control_paths());
+            let file_aliases_changed = desired.aliases.files.iter().any(|(target, aliases)| {
+                self.aliases
+                    .files
+                    .get(target)
+                    .is_none_or(|existing| !aliases.is_subset(existing))
+            });
+            let control_deps_changed = desired_control_index.exact.keys().any(|path| {
+                self.control_index
+                    .as_ref()
+                    .is_none_or(|existing| !existing.exact.contains_key(path))
+            }) || file_aliases_changed;
+            if emit_alias_changes || pass > 0 {
+                changes.extend(alias_transition_changes(
+                    root,
+                    &self.aliases,
+                    &desired.aliases,
+                    &desired_control_index,
+                ));
+                // Rescan directories that transitioned from included to pruned
+                // (e.g. dynamically became storage dirs) before the new prefilter
+                // snapshot starts dropping their interior events.
+                for dir in &desired.pruned_directories {
+                    if self.included_directories.contains(dir)
+                        && let Ok(relative) = dir.strip_prefix(&root.path)
+                        && !relative.as_os_str().is_empty()
+                    {
+                        changes.push(WorkspaceChange::RescanDirectory(relative.to_path_buf()));
+                    }
+                }
+                // Rescan directories that transitioned from pruned to included
+                // so files created while the previous prefilter snapshot still
+                // filtered them are not lost.
+                for dir in &re_included {
+                    if let Ok(relative) = dir.strip_prefix(&root.path)
+                        && !relative.as_os_str().is_empty()
+                    {
+                        changes.push(WorkspaceChange::RescanDirectory(relative.to_path_buf()));
+                    }
+                }
+            }
+            if let Some(prefilter) = &prefilter {
+                prefilter.update_from_plan(root, &desired, &desired_control_index);
+            }
+            self.pruned_directories = desired.pruned_directories;
+            self.included_directories = desired.included_directories;
+            self.aliases = desired.aliases;
+            self.control_index = Some(desired_control_index);
+            // Re-verify once after committing any change that expands watch
+            // coverage or control dependencies: newly added or replaced watches,
+            // re-included directories, newly added/changed directory aliases,
+            // or newly discovered control paths and file-alias targets.
+            let needs_reverify = added_watch
+                || !re_included.is_empty()
+                || directory_aliases_changed
+                || control_deps_changed;
+            if !needs_reverify {
+                break;
+            }
+            if pass + 1 == MAX_FOLLOW_CONVERGENCE_PASSES {
+                return Err(watcher_error(
+                    "recursive watch registration did not converge after concurrent updates",
+                ));
+            }
+        }
+        Ok(changes)
+    }
+}
+
+fn process_raw_event(
+    watcher: &mut Option<NativeWatcher>,
+    root: &RootSpec,
+    root_is_file: bool,
+    event: &Event,
+) -> Result<Vec<WorkspaceChange>, HostError> {
+    let uses_recursive_root = watcher
+        .as_ref()
+        .is_some_and(|watcher| watcher.uses_recursive_root(root, root_is_file));
+    // Check raw paths against configured control files and their ancestors
+    // before directory-alias translation replaces a physical control path with
+    // a logical path inside an excluded subtree.
+    let cached_controls = watcher
+        .as_ref()
+        .and_then(|watcher| watcher.control_index.as_ref());
+    let mut combined = raw_control_policy_changes(root, event, cached_controls)?;
+    let events = watcher.as_ref().map_or_else(
+        || vec![event.clone()],
+        |watcher| watcher.aliases.translated_events(event),
+    );
+    for translated in &events {
+        let mut pruning = uses_recursive_root.then(|| {
+            let watcher = watcher.as_mut().expect("recursive watcher");
+            RecursivePruningState {
+                pruned_directories: &mut watcher.pruned_directories,
+                included_directories: &watcher.included_directories,
+                prefilter: watcher.prefilter.as_ref(),
+            }
+        });
+        let normalized =
+            normalize_event_with_pruning(root, root_is_file, translated, pruning.as_mut())?;
+        for change in normalized.changes {
+            if !combined.changes.contains(&change) {
+                combined.changes.push(change);
+            }
+        }
+        combined.refresh_registration |= normalized.refresh_registration;
+    }
+    let registered_changed = watcher.as_ref().is_some_and(|watcher| {
+        watcher.registered_path_changed(event)
+            || events
+                .iter()
+                .any(|translated| watcher.registered_path_changed(translated))
+    });
+    if let Some(watcher) = watcher
+        && (combined.refresh_registration || registered_changed)
+    {
+        root.policy.invalidate()?;
+        let alias_changes = watcher.refresh(root, root_is_file, true)?;
+        combined.changes.extend(alias_changes);
+    }
+    Ok(combined.changes)
+}
+
+fn raw_control_policy_changes(
+    root: &RootSpec,
+    event: &Event,
+    cached_controls: Option<&ControlPathIndex>,
+) -> Result<NormalizedEvent, HostError> {
+    let mut combined = NormalizedEvent {
+        changes: Vec::new(),
+        refresh_registration: false,
+    };
+    let fallback;
+    let control_index = if let Some(cached) = cached_controls {
+        cached
+    } else {
+        let control_paths = root.policy.control_paths();
+        if control_paths.is_empty() {
+            return Ok(combined);
+        }
+        fallback = ControlPathIndex::from_controls(control_paths);
+        &fallback
+    };
+    if control_index.is_empty() {
+        return Ok(combined);
+    }
+    let topology_event = is_topology_event(event.kind);
+    for raw_path in &event.paths {
+        if topology_event && control_index.strict_ancestors.contains(raw_path) {
+            root.policy.invalidate()?;
+            if !combined.changes.contains(&WorkspaceChange::Rescan) {
+                combined.changes.push(WorkspaceChange::Rescan);
+            }
+            combined.refresh_registration = true;
+            continue;
+        }
+        if let Some(controls) = control_index.exact.get(raw_path) {
+            let mut matched = false;
+            if let Some(directory) = root.policy.control_file_changed(raw_path)? {
+                let change = WorkspaceChange::RescanDirectory(directory);
+                if !combined.changes.contains(&change) {
+                    combined.changes.push(change);
+                }
+                combined.refresh_registration = true;
+                matched = true;
+            }
+            if !matched {
+                for control in controls {
+                    if control != raw_path
+                        && let Some(directory) = root.policy.control_file_changed(control)?
+                    {
+                        let change = WorkspaceChange::RescanDirectory(directory);
+                        if !combined.changes.contains(&change) {
+                            combined.changes.push(change);
+                        }
+                        combined.refresh_registration = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok(combined)
+}
+
+fn unregister_stale(batch: &mut WatchBatch<'_>, desired: &BTreeMap<PathBuf, RecursiveMode>) {
+    let stale: Vec<_> = batch
+        .registrations
+        .keys()
+        .filter(|path| !desired.contains_key(*path))
+        .cloned()
+        .collect();
+    for path in stale {
+        batch.unregister(&path);
+    }
+}
+
+fn alias_transition_changes(
+    root: &RootSpec,
+    previous: &WatchAliases,
+    next: &WatchAliases,
+    control_index: &ControlPathIndex,
+) -> Vec<WorkspaceChange> {
+    let mut changes = Vec::new();
+    for (target, new_alias) in &next.directories {
+        if new_alias == &root.path || previous.directories.get(target) == Some(new_alias) {
+            continue;
+        }
+        if let Ok(relative) = new_alias.strip_prefix(&root.path)
+            && !relative.as_os_str().is_empty()
+        {
+            changes.push(WorkspaceChange::RescanDirectory(relative.to_path_buf()));
+        }
+    }
+    for (target, old_alias) in &previous.directories {
+        if old_alias == &root.path || next.directories.get(target) == Some(old_alias) {
+            continue;
+        }
+        if let Ok(relative) = old_alias.strip_prefix(&root.path)
+            && !relative.as_os_str().is_empty()
+        {
+            changes.push(if old_alias.exists() {
+                WorkspaceChange::RescanDirectory(relative.to_path_buf())
+            } else {
+                WorkspaceChange::DeletePrefix(relative.to_path_buf())
+            });
+        }
+    }
+    for (target, new_aliases) in &next.files {
+        let old_aliases = previous.files.get(target);
+        for alias in new_aliases {
+            if old_aliases.is_some_and(|existing| existing.contains(alias)) {
+                continue;
+            }
+            if let Ok(relative) = alias.strip_prefix(&root.path)
+                && !relative.as_os_str().is_empty()
+            {
+                let target_is_file = fs::metadata(alias).is_ok_and(|metadata| metadata.is_file());
+                if !target_is_file {
+                    // Dangling aliases (such as a directory symlink whose target
+                    // was deleted) stay in `aliases.files` only to watch for
+                    // target recreation and must not emit an `Upsert`.
+                    continue;
+                }
+                if root.policy.is_implicit_control_file(alias) {
+                    changes.push(WorkspaceChange::RescanDirectory(
+                        relative.parent().unwrap_or(Path::new("")).to_path_buf(),
+                    ));
+                } else if control_index.exact.contains_key(alias) {
+                    changes.push(WorkspaceChange::RescanDirectory(PathBuf::new()));
+                } else if root.policy.includes_file(alias).unwrap_or(false) {
+                    changes.push(WorkspaceChange::Upsert(relative.to_path_buf()));
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// Build a recursive root watch plan that avoids registering per-subdirectory
+/// watches while preserving root replacement, nested ignore controls, excluded
+/// subtree snapshots, and followed symlink coverage.
+fn recursive_watch_plan(root: &RootSpec) -> Result<WatchPlan, HostError> {
+    let mut plan = WatchPlan::default();
+    let mut non_recursive = BTreeSet::new();
+    // Watching the parent preserves root replacement and recreation detection.
+    add_existing_parent(&root.path, &mut non_recursive)?;
+    for control_path in root.policy.control_paths() {
+        non_recursive.extend(control_watch_directories(&control_path, &mut plan.aliases)?);
+    }
+
+    let mut recursive_canonical_roots = Vec::new();
+    if root.policy.can_descend(&root.path)?
+        && let Some(root_metadata) =
+            watch_path_result(&root.path, "inspect directory", fs::metadata(&root.path))?
+                .filter(fs::Metadata::is_dir)
+        && let Some(canonical_root) = watch_path_result(
+            &root.path,
+            "resolve directory",
+            fs::canonicalize(&root.path),
+        )?
+    {
+        if canonical_root != root.path {
+            plan.aliases
+                .directories
+                .insert(canonical_root.clone(), root.path.clone());
+        }
+        plan.add_directory(root.path.clone(), RecursiveMode::Recursive);
+        plan.included_directories.insert(root.path.clone());
+        recursive_canonical_roots.push(canonical_root.clone());
+
+        #[cfg(not(unix))]
+        let _ = root_metadata;
+        let mut traversal = RecursiveTreeWalk {
+            #[cfg(unix)]
+            visited_ids: BTreeSet::from([DirectoryIdentity::from_metadata(&root_metadata)]),
+            visited_canonical: BTreeSet::from([canonical_root]),
+            recursive_roots: &mut recursive_canonical_roots,
+            non_recursive: &mut non_recursive,
+            plan: &mut plan,
+        };
+        collect_recursive_tree(root, &root.path, 0, &mut traversal)?;
+    }
+
+    // Inspecting directories or traversing followed links may discover nested
+    // ignore-file symlinks or repository markers that require control watches.
+    for control_path in root.policy.control_paths() {
+        non_recursive.extend(control_watch_directories(&control_path, &mut plan.aliases)?);
+    }
+    for path in non_recursive {
+        if !is_covered_by_recursive_roots(&path, &recursive_canonical_roots)? {
+            plan.add_directory(path, RecursiveMode::NonRecursive);
+        }
+    }
+    Ok(plan)
+}
+
+struct RecursiveTreeWalk<'a> {
+    #[cfg(unix)]
+    visited_ids: BTreeSet<DirectoryIdentity>,
+    visited_canonical: BTreeSet<PathBuf>,
+    recursive_roots: &'a mut Vec<PathBuf>,
+    non_recursive: &'a mut BTreeSet<PathBuf>,
+    plan: &'a mut WatchPlan,
+}
+
+fn is_covered_by_recursive_roots(
+    path: &Path,
+    recursive_roots: &[PathBuf],
+) -> Result<bool, HostError> {
+    if recursive_roots.is_empty() {
+        return Ok(false);
+    }
+    let Some(canonical) = watch_path_result(path, "resolve directory", fs::canonicalize(path))?
+    else {
+        return Ok(false);
+    };
+    Ok(recursive_roots
+        .iter()
+        .any(|recursive_root| canonical.starts_with(recursive_root)))
+}
+
+fn collect_recursive_tree(
+    root: &RootSpec,
+    path: &Path,
+    depth: usize,
+    walk: &mut RecursiveTreeWalk<'_>,
+) -> Result<(), HostError> {
+    if root.max_depth.is_some_and(|maximum| depth + 1 > maximum) {
+        return Ok(());
+    }
+    let descend = root.recursive && root.max_depth.is_none_or(|maximum| depth + 1 < maximum);
+    let Some(entries) = watch_path_result(path, "read directory", fs::read_dir(path))? else {
+        return Ok(());
+    };
+    let mut entries = entries.collect::<Result<Vec<_>, _>>().map_err(|error| {
+        watcher_error(format!(
+            "could not read directory entry {}: {error}",
+            path.display()
+        ))
+    })?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let entry_path = entry.path();
+        let Some(file_type) =
+            watch_path_result(&entry_path, "inspect directory entry", entry.file_type())?
+        else {
+            continue;
+        };
+        if file_type.is_dir() && descend {
+            if !root.policy.can_descend_child(&entry_path)? {
+                walk.plan.pruned_directories.insert(entry_path);
+                continue;
+            }
+            if !mark_directory_visited(&entry, &entry_path, root.follow, walk)? {
+                continue;
+            }
+            walk.plan.included_directories.insert(entry_path.clone());
+            collect_recursive_tree(root, &entry_path, depth + 1, walk)?;
+        } else if file_type.is_symlink() {
+            if root.follow {
+                collect_recursive_follow_symlink(root, &entry_path, depth, descend, walk)?;
+            }
+            if root.policy.is_implicit_control_file(&entry_path)
+                && !fs::metadata(&entry_path).is_ok_and(|metadata| metadata.is_dir())
+            {
+                // Discover nested ignore-file symlinks (including initially
+                // missing targets) even when ordinary source links are
+                // unfollowed or hidden files are excluded.
+                walk.non_recursive.extend(control_watch_directories(
+                    &entry_path,
+                    &mut walk.plan.aliases,
+                )?);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark_directory_visited(
+    entry: &fs::DirEntry,
+    entry_path: &Path,
+    follow: bool,
+    walk: &mut RecursiveTreeWalk<'_>,
+) -> Result<bool, HostError> {
+    #[cfg(unix)]
+    if !follow {
+        let Some(metadata) = watch_path_result(entry_path, "inspect directory", entry.metadata())?
+        else {
+            return Ok(false);
+        };
+        return Ok(walk
+            .visited_ids
+            .insert(DirectoryIdentity::from_metadata(&metadata)));
+    }
+    #[cfg(not(unix))]
+    let _ = (entry, follow);
+    let Some(canonical) = watch_path_result(
+        entry_path,
+        "resolve directory",
+        fs::canonicalize(entry_path),
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(walk.visited_canonical.insert(canonical))
+}
+
+fn collect_recursive_follow_symlink(
+    root: &RootSpec,
+    entry_path: &Path,
+    depth: usize,
+    descend: bool,
+    walk: &mut RecursiveTreeWalk<'_>,
+) -> Result<(), HostError> {
+    if !root.policy.includes_child_file(entry_path)?
+        && !root.policy.can_descend_child(entry_path)?
+    {
+        return Ok(());
+    }
+    if watch_path_result(entry_path, "inspect link target", fs::metadata(entry_path))?
+        .is_some_and(|metadata| metadata.is_dir())
+    {
+        if !descend || !root.policy.can_descend_child(entry_path)? {
+            return Ok(());
+        }
+        let Some(canonical) = watch_path_result(
+            entry_path,
+            "resolve directory",
+            fs::canonicalize(entry_path),
+        )?
         else {
             return Ok(());
         };
-        let identity = DirectoryIdentity::from_metadata(&metadata);
-        if self.registrations.get(path) == Some(&identity) {
+        if !walk.visited_canonical.insert(canonical.clone()) {
             return Ok(());
         }
-        if self.registrations.contains_key(path) {
-            self.unregister(path);
+        if canonical != entry_path {
+            walk.plan
+                .aliases
+                .directories
+                .insert(canonical.clone(), entry_path.to_path_buf());
         }
-        let result = match &mut self.backend {
-            WatchBackend::Recommended(watcher) => watcher.watch(path, RecursiveMode::NonRecursive),
-            WatchBackend::Poll(watcher) => watcher.watch(path, RecursiveMode::NonRecursive),
-        };
-        match result {
-            Ok(()) => {
-                self.registrations.insert(path.to_path_buf(), identity);
-                Ok(())
-            }
-            Err(_)
-                if fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(watcher_error(format!(
-                "could not watch {}: {error}",
-                path.display()
-            ))),
+        walk.plan
+            .included_directories
+            .insert(entry_path.to_path_buf());
+        if !walk
+            .recursive_roots
+            .iter()
+            .any(|existing| canonical.starts_with(existing))
+        {
+            walk.plan
+                .add_directory(canonical.clone(), RecursiveMode::Recursive);
+            walk.recursive_roots.push(canonical);
         }
+        collect_recursive_tree(root, entry_path, depth + 1, walk)?;
+    } else {
+        add_file_link_parents(root, entry_path, walk.non_recursive, &mut walk.plan.aliases)?;
     }
+    Ok(())
 }
 
 /// Discover only traversable directories before asking the OS to allocate watches.
@@ -894,14 +1842,16 @@ fn watch_directories(
     register: &mut impl FnMut(&Path) -> Result<(), HostError>,
 ) -> Result<WatchPlan, HostError> {
     let mut plan = WatchPlan::default();
+    let mut initial = BTreeSet::new();
     // Watching the parent preserves root replacement and recreation detection.
-    add_existing_parent(&root.path, &mut plan.directories)?;
+    add_existing_parent(&root.path, &mut initial)?;
     for control_path in root.policy.control_paths() {
-        plan.directories
-            .extend(control_watch_directories(&control_path, &mut plan.aliases)?);
+        initial.extend(control_watch_directories(&control_path, &mut plan.aliases)?);
     }
-    for path in &plan.directories {
-        register(path)?;
+    for path in initial {
+        if plan.insert_non_recursive(path.clone()) {
+            register(&path)?;
+        }
     }
     if root_is_file {
         if watch_path_result(&root.path, "inspect root", fs::symlink_metadata(&root.path))?
@@ -916,7 +1866,7 @@ fn watch_directories(
     // Traversal may discover additional rule files (including symlink targets).
     for control in root.policy.control_paths() {
         for parent in control_watch_directories(&control, &mut plan.aliases)? {
-            if plan.directories.insert(parent.clone()) {
+            if plan.insert_non_recursive(parent.clone()) {
                 register(&parent)?;
             }
         }
@@ -988,7 +1938,7 @@ fn collect_watch_directories(
             .insert(canonical, path.to_path_buf());
     }
     // Register before enumerating children so concurrent directory creation is queued.
-    if plan.directories.insert(path.to_path_buf()) {
+    if plan.insert_non_recursive(path.to_path_buf()) {
         register(path)?;
     }
     if root.max_depth.is_some_and(|maximum| depth + 1 > maximum) {
@@ -1050,6 +2000,22 @@ fn add_file_link(
     plan: &mut WatchPlan,
     register: &mut impl FnMut(&Path) -> Result<(), HostError>,
 ) -> Result<(), HostError> {
+    let mut parents = BTreeSet::new();
+    add_file_link_parents(root, alias, &mut parents, &mut plan.aliases)?;
+    for parent in parents {
+        if plan.insert_non_recursive(parent.clone()) {
+            register(&parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn add_file_link_parents(
+    root: &RootSpec,
+    alias: &Path,
+    parents: &mut BTreeSet<PathBuf>,
+    aliases: &mut WatchAliases,
+) -> Result<(), HostError> {
     if !root.policy.includes_file(alias)? && !root.policy.can_descend(alias)? {
         return Ok(());
     }
@@ -1057,18 +2023,12 @@ fn add_file_link(
     let Some(target) = resolve_watch_alias(alias)? else {
         return Ok(());
     };
-    plan.aliases
+    aliases
         .files
         .entry(target.clone())
         .or_default()
         .insert(alias.to_path_buf());
-    let mut parents = BTreeSet::new();
-    add_existing_parent(&target, &mut parents)?;
-    for parent in parents {
-        if plan.directories.insert(parent.clone()) {
-            register(&parent)?;
-        }
-    }
+    add_existing_parent(&target, parents)?;
     Ok(())
 }
 
@@ -1084,7 +2044,14 @@ fn resolve_watch_alias(alias: &Path) -> Result<Option<PathBuf>, HostError> {
     resolve_missing_path(alias)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static RESOLVE_MISSING_PATH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_missing_path(path: &Path) -> Result<Option<PathBuf>, HostError> {
+    #[cfg(test)]
+    RESOLVE_MISSING_PATH_CALLS.with(|calls| calls.set(calls.get() + 1));
     for ancestor in path.ancestors() {
         if let Some(canonical) =
             watch_path_result(ancestor, "resolve link target", fs::canonicalize(ancestor))?
@@ -1125,10 +2092,26 @@ struct NormalizedEvent {
     refresh_registration: bool,
 }
 
+struct RecursivePruningState<'a> {
+    pruned_directories: &'a mut BTreeSet<PathBuf>,
+    included_directories: &'a BTreeSet<PathBuf>,
+    prefilter: Option<&'a RecursivePrefilter>,
+}
+
+#[cfg(test)]
 fn normalize_event(
     root: &RootSpec,
     root_is_file: bool,
     event: &Event,
+) -> Result<NormalizedEvent, HostError> {
+    normalize_event_with_pruning(root, root_is_file, event, None)
+}
+
+fn normalize_event_with_pruning(
+    root: &RootSpec,
+    root_is_file: bool,
+    event: &Event,
+    mut pruning: Option<&mut RecursivePruningState<'_>>,
 ) -> Result<NormalizedEvent, HostError> {
     let mut normalized = NormalizedEvent::default();
     if event.need_rescan() || matches!(event.kind, EventKind::Any | EventKind::Other) {
@@ -1141,9 +2124,12 @@ fn normalize_event(
         return Ok(normalized);
     }
     let topology_event = is_topology_event(event.kind);
-    let control_paths = root.policy.control_paths();
+    let control_paths = topology_control_paths(root, topology_event);
     for (index, path) in event.paths.iter().enumerate() {
-        if let Some(change) = normalize_policy_change(root, path, topology_event, &control_paths)? {
+        let known_pruned = pruning.as_deref().map(|state| &*state.pruned_directories);
+        if let Some(change) =
+            normalize_policy_change(root, path, topology_event, &control_paths, known_pruned)?
+        {
             normalized.changes.push(change);
             normalized.refresh_registration = true;
             continue;
@@ -1156,6 +2142,16 @@ fn normalize_event(
         let Some(relative) = relative_change_path(root, root_is_file, path) else {
             continue;
         };
+        // Drop interior events from subtrees that were already excluded in the
+        // last committed watch plan (or exceed static max_depth) so removals
+        // inside storage or ignored trees cannot trigger spurious watch jobs,
+        // without swallowing deletions for formerly indexed directories that
+        // dynamically became excluded.
+        if let Some(state) = pruning.as_deref()
+            && is_known_pruned_path(root, path, &relative, state.pruned_directories)
+        {
+            continue;
+        }
         // Rename sources and deletions must clear formerly indexed entries even if
         // current rules reject the path, or it cannot be inspected any more.
         if is_removed_path(event.kind, index) {
@@ -1175,6 +2171,22 @@ fn normalize_event(
                 .push(WorkspaceChange::DeletePrefix(relative));
             continue;
         };
+        if let Some(state) = pruning.as_deref()
+            && let Some(excluded_ancestor) = first_excluded_ancestor(root, &relative)?
+        {
+            // A previously included directory that dynamically flipped to
+            // excluded (e.g. gained storage lock markers) must rescan to clear
+            // formerly indexed entries and update the pruned snapshot.
+            if state.included_directories.contains(&excluded_ancestor)
+                && let Ok(scope) = excluded_ancestor.strip_prefix(&root.path)
+            {
+                normalized
+                    .changes
+                    .push(WorkspaceChange::RescanDirectory(scope.to_path_buf()));
+                normalized.refresh_registration = true;
+            }
+            continue;
+        }
         let metadata = if metadata.is_symlink() {
             normalized.refresh_registration |= topology_event;
             if !root.follow {
@@ -1196,28 +2208,117 @@ fn normalize_event(
         } else {
             metadata
         };
-        let depth = relative.components().count();
-        if metadata.is_dir() {
-            normalized.refresh_registration |= topology_event;
-            if root.recursive
-                && root.max_depth.is_none_or(|maximum| depth < maximum)
-                && root.policy.can_descend(path)?
-            {
-                normalized
-                    .changes
-                    .push(WorkspaceChange::RescanDirectory(relative));
-            }
-        } else if metadata.is_file()
-            && (root.recursive || depth <= 1)
-            && root.max_depth.is_none_or(|maximum| depth <= maximum)
-            && root.policy.includes_file(path)?
-        {
-            // Do not suppress empty/oversized files: rescanning removes their
-            // previous indexed contents when they stop satisfying size limits.
-            normalized.changes.push(WorkspaceChange::Upsert(relative));
-        }
+        normalize_existing_entry(
+            root,
+            path,
+            relative,
+            event.kind,
+            topology_event,
+            &metadata,
+            pruning.as_deref_mut(),
+            &mut normalized,
+        )?;
     }
     Ok(normalized)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_existing_entry(
+    root: &RootSpec,
+    path: &Path,
+    relative: PathBuf,
+    event_kind: EventKind,
+    topology_event: bool,
+    metadata: &fs::Metadata,
+    pruning: Option<&mut RecursivePruningState<'_>>,
+    normalized: &mut NormalizedEvent,
+) -> Result<(), HostError> {
+    let depth = relative.components().count();
+    if metadata.is_dir() {
+        let controls_before_descend = root.policy.control_paths();
+        if root.recursive
+            && root.max_depth.is_none_or(|maximum| depth < maximum)
+            && root.policy.can_descend(path)?
+        {
+            normalized.refresh_registration |= topology_event;
+            normalized
+                .changes
+                .push(WorkspaceChange::RescanDirectory(relative));
+        } else {
+            // Compare against the post-invalidation control list so unrelated
+            // dynamic controls cleared by `invalidate()` do not force a refresh.
+            let discovered_control = topology_event
+                && root
+                    .policy
+                    .control_paths()
+                    .iter()
+                    .any(|control| !controls_before_descend.contains(control));
+            if discovered_control {
+                normalized.refresh_registration = true;
+            }
+            if let Some(state) = pruning {
+                if state.included_directories.contains(path) {
+                    normalized
+                        .changes
+                        .push(WorkspaceChange::RescanDirectory(relative));
+                    normalized.refresh_registration = true;
+                } else if matches!(event_kind, EventKind::Create(_)) && !discovered_control {
+                    // Record newly created excluded directories in the prefilter
+                    // so subsequent build bursts are dropped without a restart.
+                    state.pruned_directories.insert(path.to_path_buf());
+                    if let Some(prefilter) = state.prefilter {
+                        prefilter.add_pruned_directory(path.to_path_buf());
+                    }
+                }
+            }
+        }
+    } else if metadata.is_file()
+        && (root.recursive || depth <= 1)
+        && root.max_depth.is_none_or(|maximum| depth <= maximum)
+        && root.policy.includes_file(path)?
+    {
+        // Do not suppress empty/oversized files: rescanning removes their
+        // previous indexed contents when they stop satisfying size limits.
+        normalized.changes.push(WorkspaceChange::Upsert(relative));
+    }
+    Ok(())
+}
+
+fn is_known_pruned_path(
+    root: &RootSpec,
+    path: &Path,
+    relative: &Path,
+    pruned_directories: &BTreeSet<PathBuf>,
+) -> bool {
+    if root
+        .max_depth
+        .is_some_and(|maximum| relative.components().count() > maximum)
+    {
+        return true;
+    }
+    has_pruned_strict_ancestor(&root.path, path, pruned_directories)
+}
+
+fn first_excluded_ancestor(root: &RootSpec, relative: &Path) -> Result<Option<PathBuf>, HostError> {
+    let Some(parent) = relative.parent() else {
+        return Ok(None);
+    };
+    let mut ancestor = root.path.clone();
+    for component in parent.components() {
+        ancestor.push(component);
+        if !root.policy.can_descend(&ancestor)? {
+            return Ok(Some(ancestor));
+        }
+    }
+    Ok(None)
+}
+
+fn topology_control_paths(root: &RootSpec, topology_event: bool) -> Vec<PathBuf> {
+    if topology_event {
+        root.policy.control_paths()
+    } else {
+        Vec::new()
+    }
 }
 
 fn normalize_policy_change(
@@ -1225,15 +2326,8 @@ fn normalize_policy_change(
     path: &Path,
     topology_event: bool,
     control_paths: &[PathBuf],
+    known_pruned_directories: Option<&BTreeSet<PathBuf>>,
 ) -> Result<Option<WorkspaceChange>, HostError> {
-    if topology_event
-        && watch_path_result(path, "inspect policy path", fs::symlink_metadata(path))?
-            .is_some_and(|metadata| metadata.is_dir() || metadata.is_symlink())
-    {
-        // Replaced directories and links must not inherit cached rules. Inspect
-        // the entry itself so excluded or unfollowed links need no target access.
-        root.policy.invalidate()?;
-    }
     if topology_event
         && ((root.path.starts_with(path) && path != root.path)
             || control_paths
@@ -1244,10 +2338,24 @@ fn normalize_policy_change(
         return Ok(Some(WorkspaceChange::Rescan));
     }
     // Rule changes precede ordinary hidden/ignored-file checks.
-    Ok(root
-        .policy
-        .control_file_changed(path)?
-        .map(WorkspaceChange::RescanDirectory))
+    if let Some(directory) = root.policy.control_file_changed(path)? {
+        return Ok(Some(WorkspaceChange::RescanDirectory(directory)));
+    }
+    if let Some(pruned_directories) = known_pruned_directories
+        && let Some(relative) = relative_change_path(root, false, path)
+        && is_known_pruned_path(root, path, &relative, pruned_directories)
+    {
+        return Ok(None);
+    }
+    if topology_event
+        && watch_path_result(path, "inspect policy path", fs::symlink_metadata(path))?
+            .is_some_and(|metadata| metadata.is_dir() || metadata.is_symlink())
+    {
+        // Replaced directories and links must not inherit cached rules. Inspect
+        // the entry itself so excluded or unfollowed links need no target access.
+        root.policy.invalidate()?;
+    }
+    Ok(None)
 }
 
 fn is_removed_path(kind: EventKind, index: usize) -> bool {
@@ -1348,6 +2456,133 @@ mod tests {
     use notify::event::{AccessKind, AccessMode, CreateKind, Flag};
     use std::sync::atomic::AtomicUsize;
 
+    #[derive(Clone, Default)]
+    pub(super) struct RecordingBackend {
+        opens: Arc<AtomicUsize>,
+        adds: Arc<AtomicUsize>,
+        removes: Arc<AtomicUsize>,
+        commits: Arc<AtomicUsize>,
+        on_commit: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl RecordingBackend {
+        pub(super) fn paths_mut(&mut self) -> Box<dyn PathsMut + '_> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Box::new(RecordingPathsMut { backend: self })
+        }
+
+        fn opens(&self) -> usize {
+            self.opens.load(Ordering::Relaxed)
+        }
+
+        fn adds(&self) -> usize {
+            self.adds.load(Ordering::Relaxed)
+        }
+
+        fn commits(&self) -> usize {
+            self.commits.load(Ordering::Relaxed)
+        }
+    }
+
+    struct RecordingPathsMut<'a> {
+        backend: &'a mut RecordingBackend,
+    }
+
+    impl PathsMut for RecordingPathsMut<'_> {
+        fn add(&mut self, _path: &Path, _recursive_mode: RecursiveMode) -> notify::Result<()> {
+            self.backend.adds.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn remove(&mut self, _path: &Path) -> notify::Result<()> {
+            self.backend.removes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn commit(self: Box<Self>) -> notify::Result<()> {
+            self.backend.commits.fetch_add(1, Ordering::Relaxed);
+            if let Some(callback) = &self.backend.on_commit {
+                callback();
+            }
+            Ok(())
+        }
+    }
+
+    fn recording_recursive_watcher(
+        root: &RootSpec,
+        backend: RecordingBackend,
+    ) -> (NativeWatcher, RecursivePrefilter) {
+        let prefilter = RecursivePrefilter::new(root);
+        let watcher = NativeWatcher {
+            backend: WatchBackend::Recording(backend),
+            registrations: BTreeMap::new(),
+            aliases: WatchAliases::default(),
+            pruned_directories: BTreeSet::new(),
+            included_directories: BTreeSet::new(),
+            control_index: None,
+            prefilter: Some(prefilter.clone()),
+            force_recursive_root: true,
+        };
+        (watcher, prefilter)
+    }
+
+    #[cfg(unix)]
+    fn recording_non_recursive_watcher(backend: RecordingBackend) -> NativeWatcher {
+        NativeWatcher {
+            backend: WatchBackend::Recording(backend),
+            registrations: BTreeMap::new(),
+            aliases: WatchAliases::default(),
+            pruned_directories: BTreeSet::new(),
+            included_directories: BTreeSet::new(),
+            control_index: None,
+            prefilter: None,
+            force_recursive_root: false,
+        }
+    }
+
+    #[cfg(unix)]
+    fn reset_resolve_missing_path_calls() {
+        RESOLVE_MISSING_PATH_CALLS.with(|calls| calls.set(0));
+    }
+
+    #[cfg(unix)]
+    fn resolve_missing_path_calls() -> usize {
+        RESOLVE_MISSING_PATH_CALLS.with(std::cell::Cell::get)
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct ImplicitIgnoreTestPolicy {
+        use_default_ignores: bool,
+        explicit_controls: Vec<PathBuf>,
+    }
+
+    #[cfg(unix)]
+    impl PathPolicy for ImplicitIgnoreTestPolicy {
+        fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+            Ok(!path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.starts_with('.')))
+        }
+
+        fn can_descend(&self, _path: &Path) -> Result<bool, HostError> {
+            Ok(true)
+        }
+
+        fn control_paths(&self) -> Vec<PathBuf> {
+            self.explicit_controls.clone()
+        }
+
+        fn is_implicit_control_file(&self, path: &Path) -> bool {
+            self.use_default_ignores
+                && path
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|name| matches!(name, ".gitignore" | ".ignore" | ".rgignore"))
+        }
+    }
+
     #[test]
     fn access_events_do_not_displace_changes_or_report_overflow() {
         let (sender, mut receiver) = mpsc::channel(1);
@@ -1365,12 +2600,19 @@ mod tests {
                     &sender,
                     &overflowed,
                     &overflow_notify,
+                    None,
                 );
             }
         }
         let change =
             Event::new(EventKind::Create(CreateKind::File)).add_path(PathBuf::from("tracked.rs"));
-        enqueue_event(Ok(change.clone()), &sender, &overflowed, &overflow_notify);
+        enqueue_event(
+            Ok(change.clone()),
+            &sender,
+            &overflowed,
+            &overflow_notify,
+            None,
+        );
         assert!(!overflowed.load(Ordering::Acquire));
         assert_eq!(receiver.try_recv().expect("change").expect("event"), change);
         assert!(receiver.try_recv().is_err());
@@ -1383,12 +2625,19 @@ mod tests {
         let overflow_notify = Notify::new();
         let event =
             Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any))).set_flag(Flag::Rescan);
-        enqueue_event(Ok(event.clone()), &sender, &overflowed, &overflow_notify);
+        enqueue_event(
+            Ok(event.clone()),
+            &sender,
+            &overflowed,
+            &overflow_notify,
+            None,
+        );
         enqueue_event(
             Err(notify::Error::generic("watcher interrupted")),
             &sender,
             &overflowed,
             &overflow_notify,
+            None,
         );
         assert_eq!(receiver.try_recv().expect("rescan").expect("event"), event);
         assert!(receiver.try_recv().expect("backend error").is_err());
@@ -1412,6 +2661,7 @@ mod tests {
                 &sender,
                 &overflowed,
                 &overflow_notify,
+                None,
             );
         }
         assert!(overflowed.load(Ordering::Acquire));
@@ -1487,12 +2737,12 @@ mod tests {
         })
         .expect("watch paths");
         let paths = plan.directories;
-        assert!(paths.contains(&root));
-        assert!(paths.contains(&root.join("selected/deeper")));
-        assert!(paths.contains(&temporary.path().join("config")));
+        assert!(paths.contains_key(&root));
+        assert!(paths.contains_key(&root.join("selected/deeper")));
+        assert!(paths.contains_key(&temporary.path().join("config")));
         assert!(
             !paths
-                .iter()
+                .keys()
                 .any(|path| path.starts_with(root.join("blocked")))
         );
         let parent = registered
@@ -1516,8 +2766,8 @@ mod tests {
         let mut spec = test_root(&root, root.join(".rules"));
         spec.follow = true;
         let plan = watch_directories(&spec, false, &mut |_| Ok(())).expect("watch plan");
-        assert!(plan.directories.contains(&root));
-        assert!(!plan.directories.contains(&excluded));
+        assert!(plan.directories.contains_key(&root));
+        assert!(!plan.directories.contains_key(&excluded));
         for kind in [
             EventKind::Create(CreateKind::Any),
             EventKind::Modify(ModifyKind::Name(RenameMode::To)),
@@ -1741,8 +2991,8 @@ mod tests {
         let mut spec = RootSpec::new(root.clone(), Arc::new(crate::AllowAllPaths));
         spec.follow = true;
         let plan = watch_directories(&spec, false, &mut |_| Ok(())).expect("watch plan");
-        assert!(plan.directories.contains(&root.join("a-alias")));
-        assert!(!plan.directories.contains(&real));
+        assert!(plan.directories.contains_key(&root.join("a-alias")));
+        assert!(!plan.directories.contains_key(&real));
         let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
             .add_path(real.join("old.rs"))
             .add_path(real.join("new.rs"));
@@ -1802,6 +3052,13 @@ mod tests {
         fn control_paths(&self) -> Vec<PathBuf> {
             self.controls.lock().expect("controls").clone()
         }
+
+        fn invalidate(&self) -> Result<(), HostError> {
+            // Mirror production `ScanPolicy::invalidate`, which drops
+            // dynamically discovered marker paths until rediscovery.
+            self.controls.lock().expect("controls").clear();
+            Ok(())
+        }
     }
 
     #[test]
@@ -1834,14 +3091,18 @@ mod tests {
         assert!(!watcher.registrations.contains_key(&marker));
         assert!(!watcher.registrations.contains_key(&directory.join("src")));
         fs::remove_dir_all(&marker).expect("remove directory marker");
-        watcher.refresh(&spec, false).expect("reopen subtree");
+        watcher
+            .refresh(&spec, false, false)
+            .expect("reopen subtree");
         assert!(
             watcher
                 .registrations
                 .contains_key(&directory.join("src/deep"))
         );
         fs::write(&marker, "marker file").expect("create file marker");
-        watcher.refresh(&spec, false).expect("close subtree again");
+        watcher
+            .refresh(&spec, false, false)
+            .expect("close subtree again");
         assert!(watcher.registrations.contains_key(&directory));
         assert!(!watcher.registrations.contains_key(&directory.join("src")));
         assert!(
@@ -1849,6 +3110,1731 @@ mod tests {
                 .registrations
                 .contains_key(&directory.join("src/deep"))
         );
+    }
+
+    #[test]
+    fn recursive_watch_plan_uses_single_recursive_root_plus_parent_and_external_controls() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        fs::create_dir_all(root.join("selected/deeper/leaf")).expect("selected subdirs");
+        fs::create_dir_all(root.join("blocked/deep")).expect("excluded subdirs");
+        let config = base.join("config");
+        fs::create_dir_all(&config).expect("external config");
+        let spec = test_root(&root, config.join("missing/.ignore"));
+
+        let plan = recursive_watch_plan(&spec).expect("recursive plan");
+        assert_eq!(plan.directories.get(&root), Some(&RecursiveMode::Recursive));
+        assert_eq!(
+            plan.directories.get(&base),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        assert_eq!(
+            plan.directories.get(&config),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        assert_eq!(plan.directories.len(), 3);
+        assert!(plan.pruned_directories.contains(&root.join("blocked")));
+        assert!(plan.included_directories.contains(&root.join("selected")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_watch_plan_discovers_nested_ignore_symlinks_without_follow() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        let external_config = base.join("external-config");
+        let missing_config = base.join("missing-config");
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::create_dir_all(&external_config).expect("external config dir");
+        fs::create_dir_all(&missing_config).expect("missing config dir");
+        let target = external_config.join("rules");
+        fs::write(&target, "generated.rs\n").expect("external rules");
+        let alias = root.join("src/.gitignore");
+        std::os::unix::fs::symlink(&target, &alias).expect("nested ignore symlink");
+        let missing_target = missing_config.join("rules");
+        let missing_alias = root.join("src/.ignore");
+        std::os::unix::fs::symlink(&missing_target, &missing_alias)
+            .expect("dangling nested ignore symlink");
+
+        let spec = RootSpec::new(
+            root.clone(),
+            Arc::new(ImplicitIgnoreTestPolicy {
+                use_default_ignores: true,
+                explicit_controls: Vec::new(),
+            }),
+        );
+        assert!(!spec.follow);
+        let plan = recursive_watch_plan(&spec).expect("recursive plan");
+        assert_eq!(plan.directories.get(&root), Some(&RecursiveMode::Recursive));
+        assert_eq!(
+            plan.directories.get(&external_config),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        assert_eq!(
+            plan.directories.get(&missing_config),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        assert!(!plan.directories.contains_key(&root.join("src")));
+        assert!(
+            plan.aliases
+                .files
+                .get(&target)
+                .is_some_and(|aliases| aliases.contains(&alias))
+        );
+        assert!(
+            plan.aliases
+                .files
+                .get(&missing_target)
+                .is_some_and(|aliases| aliases.contains(&missing_alias))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disabling_default_ignores_skips_implicit_ignore_symlinks_but_keeps_explicit_controls() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        let implicit_dir = base.join("outside-implicit");
+        let explicit_dir = base.join("outside-explicit");
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        fs::create_dir_all(&implicit_dir).expect("implicit dir");
+        fs::create_dir_all(&explicit_dir).expect("explicit dir");
+        let implicit_target = implicit_dir.join("rules");
+        fs::write(&implicit_target, "ignored.rs\n").expect("implicit rules");
+        let explicit_rules = explicit_dir.join("explicit.ignore");
+        fs::write(&explicit_rules, "explicit.rs\n").expect("explicit rules");
+
+        let disabled_spec = RootSpec::new(
+            root.clone(),
+            Arc::new(ImplicitIgnoreTestPolicy {
+                use_default_ignores: false,
+                explicit_controls: Vec::new(),
+            }),
+        );
+        let (mut watcher, _prefilter) =
+            recording_recursive_watcher(&disabled_spec, RecordingBackend::default());
+        watcher
+            .refresh(&disabled_spec, false, false)
+            .expect("initial");
+
+        // Adding `src/.gitignore -> /outside-implicit/rules` when default ignores
+        // are disabled must not register `outside-implicit` or emit RescanDirectory("src").
+        let gitignore_link = root.join("src/.gitignore");
+        std::os::unix::fs::symlink(&implicit_target, &gitignore_link).expect("implicit symlink");
+        let changes = watcher
+            .refresh(&disabled_spec, false, true)
+            .expect("refresh disabled");
+        assert!(!watcher.registrations.contains_key(&implicit_dir));
+        assert!(!watcher.aliases.files.contains_key(&implicit_target));
+        assert!(
+            !changes.contains(&WorkspaceChange::RescanDirectory(PathBuf::from("src"))),
+            "disabled default ignores must not emit RescanDirectory(src): {changes:?}"
+        );
+
+        // Explicit control paths must remain watched even with default ignores disabled.
+        let explicit_spec = RootSpec::new(
+            root,
+            Arc::new(ImplicitIgnoreTestPolicy {
+                use_default_ignores: false,
+                explicit_controls: vec![explicit_rules],
+            }),
+        );
+        let plan = recursive_watch_plan(&explicit_spec).expect("explicit plan");
+        assert!(!plan.directories.contains_key(&implicit_dir));
+        assert_eq!(
+            plan.directories.get(&explicit_dir),
+            Some(&RecursiveMode::NonRecursive)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_watch_plan_tracks_followed_external_links_without_registering_internal_subdirs() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        let external_dir = base.join("external-dir");
+        let external_file_dir = base.join("external-file-dir");
+        fs::create_dir_all(root.join("src/nested")).expect("internal subdirs");
+        fs::create_dir_all(root.join("z-real/deep")).expect("internal real dir");
+        fs::create_dir_all(external_dir.join("sub")).expect("external dir");
+        fs::create_dir_all(&external_file_dir).expect("external file dir");
+        let external_file = external_file_dir.join("target.rs");
+        fs::write(&external_file, "fn target() {}").expect("external file");
+        std::os::unix::fs::symlink(&external_dir, root.join("ext-dir")).expect("external dir link");
+        std::os::unix::fs::symlink(&external_file, root.join("ext-file.rs"))
+            .expect("external file link");
+        std::os::unix::fs::symlink(root.join("z-real"), root.join("a-alias"))
+            .expect("internal dir link");
+
+        let mut spec = RootSpec::new(root.clone(), Arc::new(crate::AllowAllPaths));
+        spec.follow = true;
+        let plan = recursive_watch_plan(&spec).expect("recursive follow plan");
+
+        assert_eq!(plan.directories.get(&root), Some(&RecursiveMode::Recursive));
+        assert_eq!(
+            plan.directories.get(&base),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        assert_eq!(
+            plan.directories.get(&external_dir),
+            Some(&RecursiveMode::Recursive)
+        );
+        assert_eq!(
+            plan.directories.get(&external_file_dir),
+            Some(&RecursiveMode::NonRecursive)
+        );
+        assert_eq!(plan.directories.len(), 4);
+        assert_eq!(
+            plan.aliases.directories.get(&external_dir),
+            Some(&root.join("ext-dir"))
+        );
+        assert_eq!(
+            plan.aliases.directories.get(&root.join("z-real")),
+            Some(&root.join("a-alias"))
+        );
+        assert!(
+            plan.aliases
+                .files
+                .get(&external_file)
+                .is_some_and(|aliases| aliases.contains(&root.join("ext-file.rs")))
+        );
+    }
+
+    #[test]
+    fn recursive_event_pruning_ignores_excluded_subtree_removals_and_preserves_controls() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let root = temporary.path().to_path_buf();
+        fs::create_dir_all(root.join("blocked/deep")).expect("blocked tree");
+        let policy = Arc::new(TestPolicy {
+            excluded: root.join("blocked"),
+            control_file: root.join("blocked/.marker"),
+            invalidations: AtomicUsize::new(0),
+        });
+        let mut spec = RootSpec::new(root.clone(), policy.clone());
+        spec.max_depth = Some(2);
+        let mut pruned = BTreeSet::from([root.join("blocked")]);
+        let included = BTreeSet::from([root.clone()]);
+
+        let excluded_remove = Event::new(EventKind::Remove(RemoveKind::File))
+            .add_path(root.join("blocked/deep/wal.tmp"));
+        let mut state = RecursivePruningState {
+            pruned_directories: &mut pruned,
+            included_directories: &included,
+            prefilter: None,
+        };
+        let normalized =
+            normalize_event_with_pruning(&spec, false, &excluded_remove, Some(&mut state))
+                .expect("pruned");
+        assert!(normalized.changes.is_empty());
+        assert!(!normalized.refresh_registration);
+        assert_eq!(policy.invalidations.load(Ordering::Relaxed), 0);
+
+        let excluded_dir_create =
+            Event::new(EventKind::Create(CreateKind::Folder)).add_path(root.join("blocked/deep"));
+        let normalized =
+            normalize_event_with_pruning(&spec, false, &excluded_dir_create, Some(&mut state))
+                .expect("pruned");
+        assert!(normalized.changes.is_empty());
+        assert!(!normalized.refresh_registration);
+        assert_eq!(policy.invalidations.load(Ordering::Relaxed), 0);
+
+        let deep_remove =
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(root.join("a/b/too-deep.rs"));
+        let normalized = normalize_event_with_pruning(&spec, false, &deep_remove, Some(&mut state))
+            .expect("depth pruned");
+        assert!(normalized.changes.is_empty());
+
+        let control_remove =
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(root.join("blocked/.marker"));
+        let normalized =
+            normalize_event_with_pruning(&spec, false, &control_remove, Some(&mut state))
+                .expect("control");
+        assert_eq!(
+            normalized.changes,
+            vec![WorkspaceChange::RescanDirectory(PathBuf::new())]
+        );
+        assert!(normalized.refresh_registration);
+
+        // Removing an ancestor of a control file forces a full rescan.
+        let control_ancestor_remove =
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.join("blocked"));
+        let normalized =
+            normalize_event_with_pruning(&spec, false, &control_ancestor_remove, Some(&mut state))
+                .expect("control ancestor removal");
+        assert_eq!(normalized.changes, vec![WorkspaceChange::Rescan]);
+
+        // Removing a top-level excluded directory without nested controls still clears its prefix.
+        let plain_spec = test_root(&root, root.join(".rules"));
+        let excluded_root_remove =
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.join("blocked"));
+        let normalized = normalize_event_with_pruning(
+            &plain_spec,
+            false,
+            &excluded_root_remove,
+            Some(&mut state),
+        )
+        .expect("excluded root removal");
+        assert_eq!(
+            normalized.changes,
+            vec![WorkspaceChange::DeletePrefix(PathBuf::from("blocked"))]
+        );
+    }
+
+    #[test]
+    fn recursive_pruning_preserves_removals_and_rescans_when_previously_included_dir_becomes_excluded()
+     {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let root = temporary.path().to_path_buf();
+        let cache = root.join("blocked");
+        fs::create_dir_all(&cache).expect("formerly included dir");
+        let file = cache.join("source.rs");
+        fs::write(&file, "fn source() {}").expect("source");
+        let spec = test_root(&root, root.join(".rules"));
+
+        // `blocked` was included at the last committed plan (not in `pruned`).
+        let mut pruned = BTreeSet::new();
+        let included = BTreeSet::from([root.clone(), cache.clone()]);
+        let mut state = RecursivePruningState {
+            pruned_directories: &mut pruned,
+            included_directories: &included,
+            prefilter: None,
+        };
+
+        let remove_event = Event::new(EventKind::Remove(RemoveKind::File)).add_path(file.clone());
+        let normalized =
+            normalize_event_with_pruning(&spec, false, &remove_event, Some(&mut state))
+                .expect("removal");
+        assert_eq!(
+            normalized.changes,
+            vec![WorkspaceChange::Delete(PathBuf::from("blocked/source.rs"))]
+        );
+
+        let rename_event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(file)
+            .add_path(root.join("moved.rs"));
+        fs::write(root.join("moved.rs"), "fn moved() {}").expect("moved");
+        let normalized =
+            normalize_event_with_pruning(&spec, false, &rename_event, Some(&mut state))
+                .expect("rename");
+        assert_eq!(
+            normalized.changes,
+            vec![
+                WorkspaceChange::DeletePrefix(PathBuf::from("blocked/source.rs")),
+                WorkspaceChange::Upsert(PathBuf::from("moved.rs")),
+            ]
+        );
+
+        // A non-removal event inside a directory that flipped to excluded
+        // rescans that directory so formerly indexed entries are dropped.
+        let marker = cache.join("marker.tmp");
+        fs::write(&marker, "lock").expect("marker");
+        let create_event = Event::new(EventKind::Create(CreateKind::File)).add_path(marker);
+        let normalized =
+            normalize_event_with_pruning(&spec, false, &create_event, Some(&mut state))
+                .expect("dynamic exclusion");
+        assert_eq!(
+            normalized.changes,
+            vec![WorkspaceChange::RescanDirectory(PathBuf::from("blocked"))]
+        );
+        assert!(normalized.refresh_registration);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_watcher_registers_single_recursive_root_past_4096_subdirs() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        fs::create_dir(&root).expect("workspace");
+        for index in 0..4_200 {
+            fs::create_dir(root.join(format!("dir-{index:04}"))).expect("subdir");
+        }
+        let spec = RootSpec::new(root.clone(), Arc::new(crate::AllowAllPaths));
+        let (sender, _receiver) = mpsc::channel(32);
+        let mut watcher = create_watcher(
+            &spec,
+            false,
+            &sender,
+            &Arc::new(AtomicBool::new(false)),
+            &Arc::new(Notify::new()),
+            None,
+        )
+        .expect("macos native watcher");
+        assert_eq!(watcher.registrations.len(), 2);
+        assert_eq!(
+            watcher.registrations.get(&root).map(|reg| reg.mode),
+            Some(RecursiveMode::Recursive)
+        );
+        assert_eq!(
+            watcher.registrations.get(&base).map(|reg| reg.mode),
+            Some(RecursiveMode::NonRecursive)
+        );
+        watcher.refresh(&spec, false, false).expect("noop refresh");
+        assert_eq!(watcher.registrations.len(), 2);
+    }
+
+    #[test]
+    fn recursive_refresh_commits_once_initially_and_skips_commits_on_noop_refresh() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        fs::create_dir_all(root.join("src/a")).expect("src");
+        let spec = RootSpec::new(root.clone(), Arc::new(crate::AllowAllPaths));
+        let backend = RecordingBackend::default();
+        let (mut watcher, _prefilter) = recording_recursive_watcher(&spec, backend.clone());
+
+        watcher.refresh(&spec, false, false).expect("initial");
+        assert_eq!(backend.opens(), 1);
+        assert_eq!(backend.commits(), 1);
+        assert_eq!(backend.adds(), 2);
+
+        // No-op refresh and interior directory additions perform zero commits.
+        watcher.refresh(&spec, false, false).expect("noop");
+        assert_eq!(backend.opens(), 1);
+        assert_eq!(backend.commits(), 1);
+
+        fs::create_dir_all(root.join("src/b/c")).expect("new internal dir");
+        watcher
+            .refresh(&spec, false, false)
+            .expect("internal dir noop");
+        assert_eq!(backend.opens(), 1);
+        assert_eq!(backend.commits(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_ancestor_of_followed_symlink_refreshes_aliases_and_rescans_successor() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        let external = base.join("external");
+        fs::create_dir_all(root.join("a")).expect("dir a");
+        fs::create_dir_all(root.join("b")).expect("dir b");
+        fs::create_dir_all(&external).expect("external");
+        fs::write(external.join("file.rs"), "fn lib() {}").expect("external file");
+        std::os::unix::fs::symlink(&external, root.join("a/link")).expect("alias a");
+        std::os::unix::fs::symlink(&external, root.join("b/link")).expect("alias b");
+
+        let mut spec = RootSpec::new(root.clone(), Arc::new(crate::AllowAllPaths));
+        spec.follow = true;
+        let backend = RecordingBackend::default();
+        let (mut watcher, _prefilter) = recording_recursive_watcher(&spec, backend);
+        watcher.refresh(&spec, false, false).expect("initial");
+        assert_eq!(
+            watcher.aliases.directories.get(&external),
+            Some(&root.join("a/link"))
+        );
+
+        let moved_out = base.join("moved-a");
+        fs::rename(root.join("a"), &moved_out).expect("move ancestor out");
+        let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(root.join("a"));
+        assert!(
+            watcher.registered_path_changed(&event),
+            "ancestor removal must trigger alias refresh"
+        );
+        let changes = watcher
+            .refresh(&spec, false, true)
+            .expect("refresh after ancestor move");
+        assert_eq!(
+            watcher.aliases.directories.get(&external),
+            Some(&root.join("b/link"))
+        );
+        assert!(changes.contains(&WorkspaceChange::RescanDirectory(PathBuf::from("b/link"))));
+
+        let edit = Event::new(EventKind::Modify(ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(external.join("file.rs"));
+        let translated = watcher.aliases.translated_events(&edit);
+        assert_eq!(translated[0].paths, vec![root.join("b/link/file.rs")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_follow_refresh_rechecks_newly_registered_external_roots() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical temp");
+        let root = base.join("workspace");
+        let ext_a = base.join("ext-a");
+        let ext_b = base.join("ext-b");
+        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&ext_a).expect("ext-a");
+        fs::create_dir_all(&ext_b).expect("ext-b");
+        std::os::unix::fs::symlink(&ext_a, root.join("link-a")).expect("link a");
+
+        // Simulate a symlink to ext-b appearing right after ext-a is committed.
+        let link_parent = ext_a.clone();
+        let link_target = ext_b.clone();
+        let created = Arc::new(AtomicBool::new(false));
+        let backend = RecordingBackend {
+            on_commit: Some(Arc::new(move || {
+                if !created.swap(true, Ordering::AcqRel) {
+                    let _ = std::os::unix::fs::symlink(&link_target, link_parent.join("link-b"));
+                }
+            })),
+            ..RecordingBackend::default()
+        };
+
+        let mut spec = RootSpec::new(root.clone(), Arc::new(crate::AllowAllPaths));
+        spec.follow = true;
+        let (mut watcher, _prefilter) = recording_recursive_watcher(&spec, backend);
+        let changes = watcher.refresh(&spec, false, false).expect("converge");
+        assert!(
+            watcher.registrations.contains_key(&ext_b),
+            "post-commit recheck must discover links added during initial walk"
+        );
+        assert_eq!(
+            watcher.aliases.directories.get(&ext_b),
+            Some(&root.join("link-a/link-b"))
+        );
+        assert!(
+            changes.contains(&WorkspaceChange::RescanDirectory(PathBuf::from(
+                "link-a/link-b"
+            )))
+        );
+    }
+
+    #[test]
+    fn excluded_subtree_events_do_not_displace_changes_or_report_overflow() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let root = temporary.path().to_path_buf();
+        let canonical = fs::canonicalize(&root).expect("canonical root");
+        fs::create_dir_all(root.join("blocked/deep")).expect("blocked dir");
+        fs::create_dir_all(root.join("src")).expect("src dir");
+        let control = root.join("blocked/.marker");
+        let mut spec = test_root(&root, control.clone());
+        spec.max_depth = Some(2);
+        let plan = recursive_watch_plan(&spec).expect("plan");
+        let control_index = ControlPathIndex::from_controls(spec.policy.control_paths());
+        let prefilter = RecursivePrefilter::new(&spec);
+        prefilter.update_from_plan(&spec, &plan, &control_index);
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        let overflowed = AtomicBool::new(false);
+        let overflow_notify = Notify::new();
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        ] {
+            for _ in 0..DEFAULT_RAW_EVENT_CAPACITY {
+                enqueue_event(
+                    Ok(Event::new(kind).add_path(canonical.join("blocked/deep/wal.tmp"))),
+                    &sender,
+                    &overflowed,
+                    &overflow_notify,
+                    Some(&prefilter),
+                );
+            }
+        }
+        enqueue_event(
+            Ok(Event::new(EventKind::Create(CreateKind::File))
+                .add_path(canonical.join("a/b/too-deep.rs"))),
+            &sender,
+            &overflowed,
+            &overflow_notify,
+            Some(&prefilter),
+        );
+        assert!(!overflowed.load(Ordering::Acquire));
+        assert!(receiver.try_recv().is_err());
+
+        // Actionable changes, control files, rescan flags, and errors are still queued.
+        let tracked =
+            Event::new(EventKind::Create(CreateKind::File)).add_path(canonical.join("src/live.rs"));
+        enqueue_event(
+            Ok(tracked.clone()),
+            &sender,
+            &overflowed,
+            &overflow_notify,
+            Some(&prefilter),
+        );
+        assert!(!overflowed.load(Ordering::Acquire));
+        assert_eq!(receiver.try_recv().expect("tracked").expect("ok"), tracked);
+
+        for preserved in [
+            Ok(Event::new(EventKind::Remove(RemoveKind::File))
+                .add_path(canonical.join("blocked/.marker"))),
+            Ok(Event::new(EventKind::Remove(RemoveKind::File))
+                .add_path(canonical.join("blocked/.git"))),
+            Ok(Event::new(EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )))
+            .add_path(canonical.join("src/.gitignore"))),
+            Ok(Event::new(EventKind::Create(CreateKind::File))
+                .add_path(canonical.join("blocked/deep/wal.tmp"))
+                .set_flag(Flag::Rescan)),
+            Err(notify::Error::generic("backend failure")),
+        ] {
+            enqueue_event(
+                preserved,
+                &sender,
+                &overflowed,
+                &overflow_notify,
+                Some(&prefilter),
+            );
+            assert!(
+                receiver.try_recv().is_ok(),
+                "must preserve control/rescan/error"
+            );
+        }
+        assert!(!overflowed.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefilter_preserves_missing_control_alias_target_and_followed_aliases_without_policy_io() {
+        #[derive(Debug)]
+        struct CountingPolicy {
+            excluded: PathBuf,
+            control_file: PathBuf,
+            calls: AtomicUsize,
+        }
+
+        impl PathPolicy for CountingPolicy {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(!path.starts_with(&self.excluded))
+            }
+
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok(!path.starts_with(&self.excluded))
+            }
+
+            fn control_paths(&self) -> Vec<PathBuf> {
+                vec![self.control_file.clone()]
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let root = temporary.path().canonicalize().expect("canonical root");
+        fs::create_dir_all(root.join("blocked/real_lib")).expect("blocked");
+        // Missing control target inside an excluded directory.
+        let control_alias = root.join(".gitignore");
+        let missing_target = root.join("blocked/rules");
+        std::os::unix::fs::symlink(&missing_target, &control_alias).expect("dangling control");
+        std::os::unix::fs::symlink(root.join("blocked/real_lib"), root.join("linked"))
+            .expect("followed alias");
+
+        let policy = Arc::new(CountingPolicy {
+            excluded: root.join("blocked"),
+            control_file: control_alias,
+            calls: AtomicUsize::new(0),
+        });
+        let mut spec = RootSpec::new(root.clone(), policy.clone());
+        spec.follow = true;
+        let plan = recursive_watch_plan(&spec).expect("plan");
+        let control_index = ControlPathIndex::from_controls(spec.policy.control_paths());
+        let prefilter = RecursivePrefilter::new(&spec);
+        prefilter.update_from_plan(&spec, &plan, &control_index);
+
+        let calls_after_plan = policy.calls.load(Ordering::Relaxed);
+        // Prefilter must drop ordinary excluded noise without invoking policy.
+        assert!(prefilter.should_drop(
+            &Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("blocked/junk.o"))
+        ));
+        // Creating the missing control target inside `blocked/` must NOT be dropped.
+        assert!(!prefilter.should_drop(
+            &Event::new(EventKind::Create(CreateKind::File)).add_path(missing_target)
+        ));
+        // Events inside a followed alias target under `blocked/` must NOT be dropped.
+        assert!(
+            !prefilter.should_drop(
+                &Event::new(EventKind::Create(CreateKind::File))
+                    .add_path(root.join("blocked/real_lib/mod.rs"))
+            )
+        );
+        assert_eq!(
+            policy.calls.load(Ordering::Relaxed),
+            calls_after_plan,
+            "prefilter must never call policy or perform disk I/O"
+        );
+    }
+
+    #[test]
+    fn excluded_directory_creation_skips_refresh_unless_a_new_marker_is_discovered() {
+        #[derive(Debug)]
+        struct DynamicAndStaticExcludedPolicy {
+            excluded: PathBuf,
+            controls: StdMutex<Vec<PathBuf>>,
+        }
+        impl PathPolicy for DynamicAndStaticExcludedPolicy {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                self.can_descend(path)
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!path.starts_with(&self.excluded))
+            }
+            fn control_paths(&self) -> Vec<PathBuf> {
+                self.controls.lock().expect("controls").clone()
+            }
+            fn invalidate(&self) -> Result<(), HostError> {
+                self.controls.lock().expect("controls").clear();
+                Ok(())
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let root = temporary.path().to_path_buf();
+        let blocked = root.join("blocked");
+        fs::create_dir(&blocked).expect("excluded directory");
+        let spec = test_root(&root, root.join(".rules"));
+        let event = Event::new(EventKind::Create(CreateKind::Folder)).add_path(blocked);
+        let result = normalize_event(&spec, false, &event).expect("excluded creation");
+        assert!(result.changes.is_empty());
+        assert!(!result.refresh_registration);
+
+        // Moving in a directory that already contains a marker must still refresh
+        // so non-recursive backends register its marker directory watch.
+        let nested = root.join("nested");
+        let marker = nested.join(".git");
+        fs::create_dir_all(&marker).expect("nested repo");
+        let policy = Arc::new(MarkerPolicy {
+            directory: nested.clone(),
+            marker: marker.clone(),
+            controls: StdMutex::new(Vec::new()),
+        });
+        let marker_spec = RootSpec::new(root.clone(), policy);
+        let event = Event::new(EventKind::Create(CreateKind::Folder)).add_path(nested);
+        let result = normalize_event(&marker_spec, false, &event).expect("nested repo");
+        assert!(result.changes.is_empty());
+        assert!(result.refresh_registration);
+
+        // Even when a dynamic control was previously recorded and cleared by
+        // `invalidate()`, creating an unrelated excluded directory must not refresh.
+        let unrelated = root.join("other-excluded");
+        fs::create_dir(&unrelated).expect("other excluded");
+        let dynamic_policy = Arc::new(DynamicAndStaticExcludedPolicy {
+            excluded: unrelated.clone(),
+            controls: StdMutex::new(vec![marker]),
+        });
+        let dynamic_spec = RootSpec::new(root, dynamic_policy);
+        let event = Event::new(EventKind::Create(CreateKind::Folder)).add_path(unrelated);
+        let result = normalize_event(&dynamic_spec, false, &event).expect("unrelated excluded");
+        assert!(result.changes.is_empty());
+        assert!(!result.refresh_registration);
+    }
+
+    #[test]
+    fn unrelated_refresh_rescans_directory_that_dynamically_became_excluded() {
+        #[derive(Debug)]
+        struct TogglePolicy {
+            target: PathBuf,
+            excluded: AtomicBool,
+        }
+        impl PathPolicy for TogglePolicy {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                self.can_descend(path)
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!(self.excluded.load(Ordering::Acquire) && path.starts_with(&self.target)))
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).expect("cache");
+        fs::write(cache.join("src.rs"), "fn src() {}").expect("src");
+        let policy = Arc::new(TogglePolicy {
+            target: cache.clone(),
+            excluded: AtomicBool::new(false),
+        });
+        let spec = RootSpec::new(root.clone(), policy.clone());
+        let (mut watcher, prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        watcher.refresh(&spec, false, false).expect("initial");
+
+        // Creating an unrelated dir while `cache` flips to excluded must emit
+        // RescanDirectory("cache") before the new prefilter drops interior events.
+        fs::create_dir(root.join("unrelated")).expect("unrelated");
+        policy.excluded.store(true, Ordering::Release);
+        let changes = watcher
+            .refresh(&spec, false, true)
+            .expect("interleaved refresh");
+        assert!(changes.contains(&WorkspaceChange::RescanDirectory(PathBuf::from("cache"))));
+        assert!(prefilter.should_drop(
+            &Event::new(EventKind::Remove(RemoveKind::File)).add_path(cache.join("src.rs"))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn re_including_pruned_dir_and_cached_policy_and_follow_false_controls_converge() {
+        #[derive(Debug)]
+        struct MidWalkReincludePolicy {
+            blocked: PathBuf,
+            trigger_dir: PathBuf,
+            link_path: PathBuf,
+            link_target: PathBuf,
+            block_on_disk: Arc<AtomicBool>,
+            cached_block: AtomicBool,
+            link_created: AtomicBool,
+        }
+        impl PathPolicy for MidWalkReincludePolicy {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!(self.cached_block.load(Ordering::Acquire) && path.starts_with(&self.blocked)))
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                // Once traversal has already left `lib/` and reaches `z-after`,
+                // create `lib/link -> ext` mid-walk to exercise the re-verify pass.
+                if path == self.trigger_dir
+                    && !self.cached_block.load(Ordering::Acquire)
+                    && !self.link_created.swap(true, Ordering::AcqRel)
+                {
+                    let _ = std::os::unix::fs::symlink(&self.link_target, &self.link_path);
+                }
+                Ok(!(self.cached_block.load(Ordering::Acquire) && path.starts_with(&self.blocked)))
+            }
+            fn invalidate(&self) -> Result<(), HostError> {
+                self.cached_block.store(
+                    self.block_on_disk.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
+                Ok(())
+            }
+        }
+
+        // 1. F6a + F17: re-including `lib/` creates `lib/link -> ext` AFTER
+        // pass 0 has already finished walking `lib/` (inside `can_descend("z-after")`);
+        // post-snapshot re-verification must discover and register `ext`.
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let ext = base.join("external-deep");
+        fs::create_dir_all(root.join("lib")).expect("lib");
+        fs::create_dir_all(root.join("z-after")).expect("z-after");
+        fs::create_dir_all(&ext).expect("external");
+        let block_on_disk = Arc::new(AtomicBool::new(true));
+        let policy = Arc::new(MidWalkReincludePolicy {
+            blocked: root.join("lib"),
+            trigger_dir: root.join("z-after"),
+            link_path: root.join("lib/link"),
+            link_target: ext.clone(),
+            block_on_disk: Arc::clone(&block_on_disk),
+            cached_block: AtomicBool::new(true),
+            link_created: AtomicBool::new(false),
+        });
+        let mut spec = RootSpec::new(root.clone(), policy.clone());
+        spec.follow = true;
+        let (mut watcher, prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        watcher.refresh(&spec, false, false).expect("initial");
+        assert!(watcher.pruned_directories.contains(&root.join("lib")));
+
+        block_on_disk.store(false, Ordering::Release);
+        policy.invalidate().expect("invalidate");
+        let changes = watcher.refresh(&spec, false, true).expect("re-include");
+        assert!(
+            watcher.registrations.contains_key(&ext),
+            "re-verification pass must register external link created after pass 0 left lib/"
+        );
+        assert!(changes.contains(&WorkspaceChange::RescanDirectory(PathBuf::from("lib"))));
+        assert!(!prefilter.should_drop(
+            &Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("lib/new.rs"))
+        ));
+
+        // 2. F6c: follow=false initial registration re-verifies after root commit
+        // so a nested ignore symlink created mid-walk is discovered.
+        let tmp2 = tempfile::tempdir().expect("fixture 2");
+        let base2 = tmp2.path().canonicalize().expect("canonical 2");
+        let root2 = base2.join("workspace");
+        let ext_cfg = base2.join("outside-cfg");
+        fs::create_dir_all(root2.join("src")).expect("src");
+        fs::create_dir_all(&ext_cfg).expect("ext_cfg");
+        let rules = ext_cfg.join("rules");
+        fs::write(&rules, "ignored.rs\n").expect("rules");
+        let rules_hook = rules.clone();
+        let link_hook = root2.join("src/.gitignore");
+        let created = Arc::new(AtomicBool::new(false));
+        let backend2 = RecordingBackend {
+            on_commit: Some(Arc::new(move || {
+                if !created.swap(true, Ordering::AcqRel) {
+                    let _ = std::os::unix::fs::symlink(&rules_hook, &link_hook);
+                }
+            })),
+            ..RecordingBackend::default()
+        };
+        let spec2 = RootSpec::new(
+            root2,
+            Arc::new(ImplicitIgnoreTestPolicy {
+                use_default_ignores: true,
+                explicit_controls: Vec::new(),
+            }),
+        );
+        assert!(!spec2.follow);
+        let (mut watcher2, _prefilter2) = recording_recursive_watcher(&spec2, backend2);
+        watcher2
+            .refresh(&spec2, false, false)
+            .expect("follow=false initial converge");
+        assert!(
+            watcher2.registrations.contains_key(&ext_cfg),
+            "follow=false initial refresh must discover mid-walk nested ignore symlinks"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convergence_recheck_invalidates_cached_policy_before_re_walking() {
+        #[derive(Debug)]
+        struct CachedPolicy {
+            blocked: PathBuf,
+            block_on_disk: Arc<AtomicBool>,
+            cached: AtomicBool,
+        }
+        impl PathPolicy for CachedPolicy {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                self.can_descend(path)
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!(self.cached.load(Ordering::Acquire) && path.starts_with(&self.blocked)))
+            }
+            fn invalidate(&self) -> Result<(), HostError> {
+                self.cached.store(
+                    self.block_on_disk.load(Ordering::Acquire),
+                    Ordering::Release,
+                );
+                Ok(())
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let ext_a = base.join("outside-a");
+        let ext_b = base.join("outside-b");
+        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(ext_a.join("child")).expect("ext-a child");
+        fs::create_dir_all(&ext_b).expect("ext-b");
+        std::os::unix::fs::symlink(&ext_a, root.join("link-a")).expect("link a");
+        std::os::unix::fs::symlink(&ext_b, ext_a.join("child/link-b")).expect("link b");
+
+        let block_on_disk = Arc::new(AtomicBool::new(true));
+        let flip_on_commit = Arc::clone(&block_on_disk);
+        let backend = RecordingBackend {
+            on_commit: Some(Arc::new(move || {
+                // Unblock child right when ext-a commits; pass 1 must call
+                // `policy.invalidate()` to see the unblocked link to ext-b.
+                flip_on_commit.store(false, Ordering::Release);
+            })),
+            ..RecordingBackend::default()
+        };
+        let policy = Arc::new(CachedPolicy {
+            blocked: root.join("link-a/child"),
+            block_on_disk,
+            cached: AtomicBool::new(true),
+        });
+        let mut spec = RootSpec::new(root, policy);
+        spec.follow = true;
+        let (mut watcher, _prefilter) = recording_recursive_watcher(&spec, backend);
+        watcher.refresh(&spec, false, false).expect("converge");
+        assert!(
+            watcher.registrations.contains_key(&ext_b),
+            "pass > 0 must invalidate cached policy rules before re-walking"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefilter_drops_excluded_subtrees_inside_followed_directory_symlinks() {
+        #[derive(Debug)]
+        struct BlockNodeModulesWithControl(PathBuf);
+        impl PathPolicy for BlockNodeModulesWithControl {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!path
+                    .components()
+                    .any(|component| component.as_os_str() == "node_modules"))
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                self.includes_file(path)
+            }
+            fn control_paths(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let external = base.join("outside-lib");
+        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(external.join("node_modules/pkg")).expect("ext node_modules");
+        fs::create_dir_all(external.join("src")).expect("ext src");
+        let external_control = external.join("node_modules/rules");
+        fs::write(&external_control, "*.rs\n").expect("external explicit ignore");
+        std::os::unix::fs::symlink(&external, root.join("lib")).expect("dir symlink");
+
+        let mut spec = RootSpec::new(
+            root.clone(),
+            Arc::new(BlockNodeModulesWithControl(external_control.clone())),
+        );
+        spec.follow = true;
+        let plan = recursive_watch_plan(&spec).expect("plan");
+        let control_index = ControlPathIndex::from_controls(spec.policy.control_paths());
+        let prefilter = RecursivePrefilter::new(&spec);
+        prefilter.update_from_plan(&spec, &plan, &control_index);
+
+        // Events inside excluded subtrees of followed external directories must drop.
+        assert!(
+            prefilter.should_drop(
+                &Event::new(EventKind::Create(CreateKind::File))
+                    .add_path(external.join("node_modules/pkg/index.js"))
+            )
+        );
+        // An explicit ignore file living inside an excluded external subdir must NOT drop.
+        assert!(
+            !prefilter.should_drop(
+                &Event::new(EventKind::Modify(ModifyKind::Data(
+                    notify::event::DataChange::Content
+                )))
+                .add_path(external_control)
+            ),
+            "explicit control path inside followed excluded subdir must bypass pruning"
+        );
+        // Live files and removals of the external directory itself must be preserved.
+        assert!(!prefilter.should_drop(
+            &Event::new(EventKind::Create(CreateKind::File)).add_path(external.join("src/live.rs"))
+        ));
+        assert!(
+            !prefilter
+                .should_drop(&Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(external))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn convergence_exhaustion_returns_retryable_error() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        fs::create_dir_all(&root).expect("root");
+        let dirs: Vec<PathBuf> = (0..5)
+            .map(|index| {
+                let dir = base.join(format!("ext-{index}"));
+                fs::create_dir_all(&dir).expect("ext dir");
+                dir
+            })
+            .collect();
+        std::os::unix::fs::symlink(&dirs[0], root.join("link-0")).expect("link 0");
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let dirs_hook = dirs.clone();
+        let backend = RecordingBackend {
+            on_commit: Some(Arc::new(move || {
+                let current = step.fetch_add(1, Ordering::AcqRel);
+                if current + 1 < dirs_hook.len() {
+                    let _ = std::os::unix::fs::symlink(
+                        &dirs_hook[current + 1],
+                        dirs_hook[current].join(format!("link-{}", current + 1)),
+                    );
+                }
+            })),
+            ..RecordingBackend::default()
+        };
+        let mut spec = RootSpec::new(root, Arc::new(crate::AllowAllPaths));
+        spec.follow = true;
+        let (mut watcher, _prefilter) = recording_recursive_watcher(&spec, backend);
+        let error = watcher
+            .refresh(&spec, false, false)
+            .expect_err("exhausted convergence must return retryable error");
+        assert!(error.to_string().contains("did not converge"));
+        watcher
+            .refresh(&spec, false, false)
+            .expect("recovery refresh");
+        assert!(watcher.registrations.contains_key(&dirs[4]));
+    }
+
+    #[test]
+    fn unrelated_refresh_keeps_prefilter_active_against_excluded_bursts() {
+        #[derive(Debug)]
+        struct MidRefreshBurstPolicy {
+            excluded: PathBuf,
+            trigger: PathBuf,
+            burst_file: PathBuf,
+            prefilter: StdMutex<Option<RecursivePrefilter>>,
+            sender: mpsc::Sender<notify::Result<Event>>,
+            overflowed: Arc<AtomicBool>,
+            notify: Arc<Notify>,
+            armed: AtomicBool,
+        }
+        impl PathPolicy for MidRefreshBurstPolicy {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!path.starts_with(&self.excluded))
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                if path == self.trigger && self.armed.swap(false, Ordering::AcqRel) {
+                    let filter = self.prefilter.lock().expect("filter").clone();
+                    for _ in 0..12 {
+                        enqueue_event(
+                            Ok(Event::new(EventKind::Create(CreateKind::File))
+                                .add_path(self.burst_file.clone())),
+                            &self.sender,
+                            &self.overflowed,
+                            &self.notify,
+                            filter.as_ref(),
+                        );
+                    }
+                }
+                Ok(!path.starts_with(&self.excluded))
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        fs::create_dir_all(root.join("node_modules/pkg")).expect("node_modules");
+        fs::create_dir_all(root.join("unrelated")).expect("unrelated");
+
+        let (sender, mut receiver) = mpsc::channel(8);
+        let overflowed = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let policy = Arc::new(MidRefreshBurstPolicy {
+            excluded: root.join("node_modules"),
+            trigger: root.join("unrelated"),
+            burst_file: root.join("node_modules/pkg/noise.js"),
+            prefilter: StdMutex::new(None),
+            sender,
+            overflowed: Arc::clone(&overflowed),
+            notify,
+            armed: AtomicBool::new(false),
+        });
+        let spec = RootSpec::new(root, policy.clone());
+        let (mut watcher, prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        *policy.prefilter.lock().expect("set filter") = Some(prefilter);
+        watcher.refresh(&spec, false, false).expect("initial");
+
+        policy.armed.store(true, Ordering::Release);
+        watcher
+            .refresh(&spec, false, true)
+            .expect("unrelated refresh");
+        assert!(
+            !overflowed.load(Ordering::Acquire),
+            "unrelated refresh must keep prefiltering active and prevent queue overflow"
+        );
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_directory_symlink_emits_delete_prefix_without_bogus_upsert() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let external = base.join("outside-lib");
+        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(&external).expect("external");
+        std::os::unix::fs::symlink(&external, root.join("lib")).expect("dir symlink");
+
+        let mut spec = RootSpec::new(root, Arc::new(crate::AllowAllPaths));
+        spec.follow = true;
+        let (mut watcher, _prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        watcher.refresh(&spec, false, false).expect("initial");
+
+        // Remove the external directory while leaving the dangling symlink in place.
+        fs::remove_dir_all(&external).expect("remove external target");
+        let changes = watcher
+            .refresh(&spec, false, true)
+            .expect("refresh after dangling");
+        assert!(changes.contains(&WorkspaceChange::DeletePrefix(PathBuf::from("lib"))));
+        assert!(
+            !changes.contains(&WorkspaceChange::Upsert(PathBuf::from("lib"))),
+            "dangling directory symlink must not emit bogus Upsert: {changes:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn moving_in_control_ancestor_under_directory_alias_refreshes_and_invalidates_policy() {
+        #[derive(Debug)]
+        struct AliasControlPolicy {
+            excluded_dir: PathBuf,
+            control_file: PathBuf,
+            blocked_rule_loaded: AtomicBool,
+        }
+        impl PathPolicy for AliasControlPolicy {
+            fn control_paths(&self) -> Vec<PathBuf> {
+                vec![self.control_file.clone()]
+            }
+            fn invalidate(&self) -> Result<(), HostError> {
+                let loaded = fs::read_to_string(&self.control_file)
+                    .is_ok_and(|text| text.contains("blocked.rs"));
+                self.blocked_rule_loaded.store(loaded, Ordering::Release);
+                Ok(())
+            }
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                if path.starts_with(&self.excluded_dir) {
+                    return Ok(false);
+                }
+                if self.blocked_rule_loaded.load(Ordering::Acquire)
+                    && path.file_name().and_then(std::ffi::OsStr::to_str) == Some("blocked.rs")
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!path.starts_with(&self.excluded_dir))
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let outside_a = base.join("outside-a");
+        let outside_b = base.join("outside-b");
+        let staged_cfg = base.join("staged-cfg");
+        fs::create_dir_all(&root).expect("root");
+        fs::create_dir_all(outside_a.join("node_modules")).expect("outside-a");
+        fs::create_dir_all(&outside_b).expect("outside-b");
+        fs::create_dir_all(&staged_cfg).expect("staged-cfg");
+        fs::write(outside_b.join("rules"), "blocked.rs\n").expect("rules");
+        std::os::unix::fs::symlink(outside_b.join("rules"), staged_cfg.join("rules"))
+            .expect("rules link");
+        std::os::unix::fs::symlink(&outside_a, root.join("lib")).expect("lib link");
+
+        let control_file = outside_a.join("node_modules/cfg/rules");
+        let policy = Arc::new(AliasControlPolicy {
+            excluded_dir: root.join("lib/node_modules"),
+            control_file,
+            blocked_rule_loaded: AtomicBool::new(false),
+        });
+        let mut spec = RootSpec::new(root.clone(), policy.clone());
+        spec.follow = true;
+        let (mut watcher, prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        watcher.refresh(&spec, false, false).expect("initial");
+        assert!(!watcher.registrations.contains_key(&outside_b));
+
+        // Move in the pre-populated `cfg/` directory under the excluded alias subtree.
+        let moved_cfg = outside_a.join("node_modules/cfg");
+        fs::rename(&staged_cfg, &moved_cfg).expect("move cfg");
+        let rename_event =
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To))).add_path(moved_cfg);
+        assert!(
+            !prefilter.should_drop(&rename_event),
+            "prefilter must preserve topology events on control-path ancestors"
+        );
+        let mut watcher_slot = Some(watcher);
+        let changes = process_raw_event(&mut watcher_slot, &spec, false, &rename_event)
+            .expect("process rename");
+        let watcher = watcher_slot.expect("watcher retained");
+        assert!(changes.contains(&WorkspaceChange::Rescan));
+        assert!(
+            !policy
+                .includes_file(&root.join("blocked.rs"))
+                .expect("policy reloaded"),
+            "moving in control ancestor must invalidate policy so new rules apply"
+        );
+        assert!(
+            watcher.registrations.contains_key(&outside_b),
+            "refresh triggered by raw control ancestor must register target directory B"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adding_internal_directory_alias_reverifies_nested_external_symlink_created_mid_refresh() {
+        #[derive(Debug)]
+        struct MidRefreshNestedLinkPolicy {
+            excluded: PathBuf,
+            trigger: PathBuf,
+            link_path: PathBuf,
+            link_target: PathBuf,
+            prefilter: StdMutex<Option<RecursivePrefilter>>,
+            raw_dropped: AtomicBool,
+            armed: AtomicBool,
+        }
+        impl PathPolicy for MidRefreshNestedLinkPolicy {
+            fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(!path.starts_with(&self.excluded))
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                if path == self.trigger && self.armed.swap(false, Ordering::AcqRel) {
+                    std::os::unix::fs::symlink(&self.link_target, &self.link_path)
+                        .expect("create nested link mid-refresh");
+                    let raw_event = Event::new(EventKind::Create(CreateKind::Any))
+                        .add_path(self.link_path.clone());
+                    let dropped = self
+                        .prefilter
+                        .lock()
+                        .expect("prefilter")
+                        .as_ref()
+                        .expect("installed")
+                        .should_drop(&raw_event);
+                    self.raw_dropped.store(dropped, Ordering::Release);
+                }
+                Ok(!path.starts_with(&self.excluded))
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let outside_b = base.join("outside-b");
+        fs::create_dir_all(root.join("node_modules/pkg")).expect("pkg");
+        fs::create_dir_all(root.join("z-after")).expect("z-after");
+        fs::create_dir_all(&outside_b).expect("outside-b");
+
+        let policy = Arc::new(MidRefreshNestedLinkPolicy {
+            excluded: root.join("node_modules"),
+            trigger: root.join("z-after"),
+            link_path: root.join("node_modules/pkg/link"),
+            link_target: outside_b.clone(),
+            prefilter: StdMutex::new(None),
+            raw_dropped: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+        });
+        let mut spec = RootSpec::new(root.clone(), policy.clone());
+        spec.follow = true;
+        let (mut watcher, prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        *policy.prefilter.lock().expect("set filter") = Some(prefilter);
+        watcher.refresh(&spec, false, false).expect("initial");
+
+        // Add internal directory alias `lib -> node_modules/pkg` and create a
+        // nested external symlink under `node_modules/pkg` mid-refresh before
+        // the new prefilter snapshot publishes.
+        std::os::unix::fs::symlink(root.join("node_modules/pkg"), root.join("lib"))
+            .expect("internal alias");
+        policy.armed.store(true, Ordering::Release);
+        watcher
+            .refresh(&spec, false, true)
+            .expect("refresh converges");
+        assert!(
+            policy.raw_dropped.load(Ordering::Acquire),
+            "old snapshot dropped raw physical event under node_modules/pkg"
+        );
+        assert_eq!(
+            watcher
+                .registrations
+                .get(&outside_b)
+                .map(|registration| registration.mode),
+            Some(RecursiveMode::Recursive),
+            "directory alias addition must trigger re-verification and monitor outside-b"
+        );
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct MidRefreshControlEditPolicy {
+        excluded: PathBuf,
+        gitignore_link: PathBuf,
+        rules_target: PathBuf,
+        child_dir: PathBuf,
+        trigger: PathBuf,
+        prefilter: StdMutex<Option<RecursivePrefilter>>,
+        cached_ignores_child: StdMutex<Option<bool>>,
+        raw_dropped: AtomicBool,
+        armed: AtomicBool,
+    }
+
+    #[cfg(unix)]
+    impl MidRefreshControlEditPolicy {
+        fn ignores_child(&self) -> bool {
+            let mut cached = self.cached_ignores_child.lock().expect("cache");
+            *cached.get_or_insert_with(|| {
+                fs::read_to_string(&self.gitignore_link)
+                    .is_ok_and(|content| content.contains("child/"))
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    impl PathPolicy for MidRefreshControlEditPolicy {
+        fn is_implicit_control_file(&self, path: &Path) -> bool {
+            path == self.gitignore_link
+        }
+        fn invalidate(&self) -> Result<(), HostError> {
+            *self.cached_ignores_child.lock().expect("cache") = None;
+            Ok(())
+        }
+        fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+            if path.starts_with(&self.excluded) {
+                return Ok(false);
+            }
+            if path.starts_with(&self.child_dir) && self.ignores_child() {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+            if path == self.trigger && self.armed.swap(false, Ordering::AcqRel) {
+                fs::write(&self.rules_target, "").expect("clear rules mid-refresh");
+                let edit = Event::new(EventKind::Modify(ModifyKind::Data(
+                    notify::event::DataChange::Content,
+                )))
+                .add_path(self.rules_target.clone());
+                let dropped = self
+                    .prefilter
+                    .lock()
+                    .expect("prefilter")
+                    .as_ref()
+                    .expect("installed")
+                    .should_drop(&edit);
+                self.raw_dropped.store(dropped, Ordering::Release);
+            }
+            if path.starts_with(&self.excluded) {
+                return Ok(false);
+            }
+            if path.starts_with(&self.child_dir) && self.ignores_child() {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newly_discovered_control_file_alias_in_excluded_dir_reverifies_mid_refresh_edit() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        fs::create_dir_all(root.join("node_modules")).expect("node_modules");
+        fs::create_dir_all(root.join("src/child")).expect("src/child");
+        fs::create_dir_all(root.join("z-after")).expect("z-after");
+        let rules_target = root.join("node_modules/rules");
+        fs::write(&rules_target, "child/\n").expect("rules");
+
+        let policy = Arc::new(MidRefreshControlEditPolicy {
+            excluded: root.join("node_modules"),
+            gitignore_link: root.join("src/.gitignore"),
+            rules_target: rules_target.clone(),
+            child_dir: root.join("src/child"),
+            trigger: root.join("z-after"),
+            prefilter: StdMutex::new(None),
+            cached_ignores_child: StdMutex::new(None),
+            raw_dropped: AtomicBool::new(false),
+            armed: AtomicBool::new(false),
+        });
+        let spec = RootSpec::new(root.clone(), policy.clone());
+        let (mut watcher, prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        *policy.prefilter.lock().expect("set filter") = Some(prefilter.clone());
+        watcher.refresh(&spec, false, false).expect("initial");
+
+        // Point `src/.gitignore` at `node_modules/rules` (which initially prunes
+        // `src/child`), then clear `rules` while pass 0 is walking `z-after`.
+        std::os::unix::fs::symlink(&rules_target, root.join("src/.gitignore"))
+            .expect("gitignore symlink");
+        policy.invalidate().expect("invalidate");
+        policy.armed.store(true, Ordering::Release);
+        watcher
+            .refresh(&spec, false, true)
+            .expect("refresh converges");
+
+        assert!(
+            policy.raw_dropped.load(Ordering::Acquire),
+            "old snapshot dropped modification to newly linked control target"
+        );
+        let live_event = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(root.join("src/child/live.rs"));
+        assert!(
+            !prefilter.should_drop(&live_event),
+            "re-verification must un-prune src/child after control target cleared"
+        );
+        assert!(
+            policy
+                .includes_file(&root.join("src/child/live.rs"))
+                .expect("fresh policy"),
+            "policy cache must reflect cleared control target"
+        );
+    }
+
+    #[test]
+    fn replaced_excluded_directory_with_file_does_not_overwrite_upsert_with_rescan_directory() {
+        #[derive(Debug)]
+        struct DirOnlyTmpPolicy {
+            tmp: PathBuf,
+        }
+        impl PathPolicy for DirOnlyTmpPolicy {
+            fn includes_file(&self, _path: &Path) -> Result<bool, HostError> {
+                Ok(true)
+            }
+            fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+                Ok(path != self.tmp)
+            }
+        }
+
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        fs::create_dir_all(root.join("tmp")).expect("tmp dir");
+        fs::create_dir_all(root.join("unrelated")).expect("unrelated");
+
+        let spec = RootSpec::new(
+            root.clone(),
+            Arc::new(DirOnlyTmpPolicy {
+                tmp: root.join("tmp"),
+            }),
+        );
+        let (mut watcher, _prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        watcher.refresh(&spec, false, false).expect("initial");
+        assert!(watcher.pruned_directories.contains(&root.join("tmp")));
+
+        // Replace excluded directory `tmp/` with a regular file `tmp`.
+        fs::remove_dir_all(root.join("tmp")).expect("remove tmp dir");
+        fs::write(root.join("tmp"), "regular file\n").expect("create tmp file");
+        let refresh_changes = watcher
+            .refresh(&spec, false, true)
+            .expect("refresh after file replacement");
+
+        let mut batch = ChangeSet::new(64);
+        batch.add(WorkspaceChange::DeletePrefix(PathBuf::from("tmp")));
+        batch.add(WorkspaceChange::Upsert(PathBuf::from("tmp")));
+        batch.add(WorkspaceChange::RescanDirectory(PathBuf::from("unrelated")));
+        for change in refresh_changes {
+            batch.add(change);
+        }
+        let emitted = batch.take_batch().changes;
+        assert!(
+            emitted.contains(&WorkspaceChange::Upsert(PathBuf::from("tmp"))),
+            "replacing excluded dir with regular file must preserve Upsert: {emitted:?}"
+        );
+        assert!(
+            !emitted.contains(&WorkspaceChange::RescanDirectory(PathBuf::from("tmp"))),
+            "regular file must not be misclassified as a re-included directory: {emitted:?}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct MidRefreshControlDirPolicy {
+        control_file: PathBuf,
+        child_dir: PathBuf,
+        trigger: PathBuf,
+        cached_ignores_child: StdMutex<Option<bool>>,
+        armed: AtomicBool,
+    }
+
+    impl MidRefreshControlDirPolicy {
+        fn ignores_child(&self) -> bool {
+            let mut cached = self.cached_ignores_child.lock().expect("cache");
+            *cached.get_or_insert_with(|| {
+                fs::read_to_string(&self.control_file)
+                    .is_ok_and(|content| content.contains("src/child/"))
+            })
+        }
+    }
+
+    impl PathPolicy for MidRefreshControlDirPolicy {
+        fn control_paths(&self) -> Vec<PathBuf> {
+            vec![self.control_file.clone()]
+        }
+
+        fn invalidate(&self) -> Result<(), HostError> {
+            *self.cached_ignores_child.lock().expect("cache") = None;
+            Ok(())
+        }
+
+        fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+            Ok(!(path.starts_with(&self.child_dir) && self.ignores_child()))
+        }
+
+        fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+            if path == self.trigger && self.armed.swap(false, Ordering::AcqRel) {
+                fs::write(&self.control_file, "").expect("empty rules mid-refresh");
+            }
+            Ok(!(path.starts_with(&self.child_dir) && self.ignores_child()))
+        }
+    }
+
+    #[test]
+    fn adding_non_recursive_control_directory_reverifies_mid_refresh_rule_edit() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let outside_a = base.join("outside-a");
+        let staged_cfg = base.join("staged-cfg");
+        fs::create_dir_all(root.join("src/child")).expect("src/child");
+        fs::create_dir_all(root.join("z-after")).expect("z-after");
+        fs::create_dir_all(&outside_a).expect("outside-a");
+        fs::create_dir_all(&staged_cfg).expect("staged-cfg");
+        fs::write(staged_cfg.join("rules"), "src/child/\n").expect("staged rules");
+
+        let cfg_dir = outside_a.join("cfg");
+        let control_file = cfg_dir.join("rules");
+        let policy = Arc::new(MidRefreshControlDirPolicy {
+            control_file,
+            child_dir: root.join("src/child"),
+            trigger: root.join("z-after"),
+            cached_ignores_child: StdMutex::new(None),
+            armed: AtomicBool::new(false),
+        });
+        let spec = RootSpec::new(root.clone(), policy.clone());
+        let (mut watcher, prefilter) =
+            recording_recursive_watcher(&spec, RecordingBackend::default());
+        watcher.refresh(&spec, false, false).expect("initial");
+        assert!(watcher.registrations.contains_key(&outside_a));
+        assert!(!watcher.registrations.contains_key(&cfg_dir));
+
+        // Move in pre-populated `cfg/` containing `rules`, then clear `rules`
+        // while pass 0 is walking `z-after` before `cfg/` is watched.
+        fs::rename(&staged_cfg, &cfg_dir).expect("move cfg");
+        policy.armed.store(true, Ordering::Release);
+        let move_event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(cfg_dir.clone());
+        let mut watcher_slot = Some(watcher);
+        let changes = process_raw_event(&mut watcher_slot, &spec, false, &move_event)
+            .expect("process control dir move");
+        let watcher = watcher_slot.expect("watcher retained");
+
+        assert!(watcher.registrations.contains_key(&cfg_dir));
+        assert!(changes.contains(&WorkspaceChange::Rescan));
+        assert!(
+            policy
+                .includes_file(&root.join("src/child/live.rs"))
+                .expect("fresh policy"),
+            "policy cache must reload rules edited before non-recursive control watch started"
+        );
+        let live_event = Event::new(EventKind::Create(CreateKind::File))
+            .add_path(root.join("src/child/live.rs"));
+        assert!(
+            !prefilter.should_drop(&live_event),
+            "re-verification must un-prune src/child so future events are not dropped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct ManyControlsPolicy {
+        controls: Vec<PathBuf>,
+        explicit_control: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PathPolicy for ManyControlsPolicy {
+        fn includes_file(&self, path: &Path) -> Result<bool, HostError> {
+            Ok(path.extension().and_then(std::ffi::OsStr::to_str) == Some("rs"))
+        }
+
+        fn can_descend(&self, path: &Path) -> Result<bool, HostError> {
+            Ok(!path.join(".git").exists())
+        }
+
+        fn control_file_changed(&self, path: &Path) -> Result<Option<PathBuf>, HostError> {
+            if path == self.explicit_control {
+                return Ok(Some(PathBuf::new()));
+            }
+            Ok(None)
+        }
+
+        fn control_paths(&self) -> Vec<PathBuf> {
+            self.controls.clone()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_events_reuse_cached_control_index_without_canonicalizing_control_paths() {
+        let temporary = tempfile::tempdir().expect("fixture");
+        let base = temporary.path().canonicalize().expect("canonical");
+        let root = base.join("workspace");
+        let v1 = base.join("outside-v1");
+        let v2 = base.join("outside-v2");
+        fs::create_dir_all(root.join("src")).expect("src");
+        fs::create_dir_all(&v1).expect("v1");
+        fs::create_dir_all(&v2).expect("v2");
+        fs::write(v1.join("rules"), "").expect("v1 rules");
+        fs::write(v2.join("rules"), "").expect("v2 rules");
+        let link = base.join("outside-link");
+        std::os::unix::fs::symlink(&v1, &link).expect("link v1");
+        let explicit_control = link.join("rules");
+
+        let mut controls = vec![explicit_control.clone()];
+        for index in 0..128 {
+            let repo = root.join(format!("nested-{index:03}"));
+            let marker = repo.join(".git");
+            fs::create_dir_all(&marker).expect("nested repo");
+            controls.push(marker);
+        }
+        let source = root.join("src/live.rs");
+        fs::write(&source, "fn live() {}\n").expect("source");
+
+        let spec = RootSpec::new(
+            root.clone(),
+            Arc::new(ManyControlsPolicy {
+                controls,
+                explicit_control,
+            }),
+        );
+
+        for recursive in [true, false] {
+            reset_resolve_missing_path_calls();
+            let mut watcher = if recursive {
+                recording_recursive_watcher(&spec, RecordingBackend::default()).0
+            } else {
+                recording_non_recursive_watcher(RecordingBackend::default())
+            };
+            watcher.refresh(&spec, false, false).expect("initial");
+            assert!(
+                resolve_missing_path_calls() > 0,
+                "initial refresh should resolve control paths into cache"
+            );
+
+            reset_resolve_missing_path_calls();
+            let mut watcher_slot = Some(watcher);
+            for _ in 0..32 {
+                let edit = Event::new(EventKind::Modify(ModifyKind::Data(
+                    notify::event::DataChange::Content,
+                )))
+                .add_path(source.clone());
+                let changes =
+                    process_raw_event(&mut watcher_slot, &spec, false, &edit).expect("edit");
+                assert_eq!(changes, vec![WorkspaceChange::Upsert("src/live.rs".into())]);
+            }
+            let removed = Event::new(EventKind::Remove(RemoveKind::File))
+                .add_path(root.join("src/deleted.rs"));
+            let changes =
+                process_raw_event(&mut watcher_slot, &spec, false, &removed).expect("remove");
+            assert_eq!(
+                changes,
+                vec![WorkspaceChange::Delete("src/deleted.rs".into())]
+            );
+            assert_eq!(
+                resolve_missing_path_calls(),
+                0,
+                "ordinary events must not call resolve_missing_path (recursive={recursive})"
+            );
+
+            // Physical path edits to a cached control target still trigger rescans.
+            let target_edit = Event::new(EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )))
+            .add_path(v1.join("rules"));
+            let changes = process_raw_event(&mut watcher_slot, &spec, false, &target_edit)
+                .expect("control edit");
+            assert!(changes.contains(&WorkspaceChange::RescanDirectory(PathBuf::new())));
+
+            // Retargeting a control ancestor refreshes the cached index to v2.
+            fs::remove_file(&link).expect("remove old link");
+            std::os::unix::fs::symlink(&v2, &link).expect("link v2");
+            let retarget = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(link.clone());
+            let changes = process_raw_event(&mut watcher_slot, &spec, false, &retarget)
+                .expect("retarget ancestor");
+            assert!(changes.contains(&WorkspaceChange::Rescan));
+
+            let v2_edit = Event::new(EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )))
+            .add_path(v2.join("rules"));
+            let changes = process_raw_event(&mut watcher_slot, &spec, false, &v2_edit)
+                .expect("v2 control edit");
+            assert!(changes.contains(&WorkspaceChange::RescanDirectory(PathBuf::new())));
+
+            // Restore link -> v1 for the next loop iteration.
+            fs::remove_file(&link).expect("remove v2 link");
+            std::os::unix::fs::symlink(&v1, &link).expect("restore link v1");
+        }
     }
 
     mod flush;

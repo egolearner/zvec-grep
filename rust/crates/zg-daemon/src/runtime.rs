@@ -253,9 +253,9 @@ async fn stream_index(
             embedding: None,
         };
         let _ = sender.send(IndexStreamEvent::Progress(initial)).await;
-        let operation = execute_command(State(state), headers, Json(DaemonCommand::Index(options)));
+        let operation = execute_index(&state, options);
         tokio::pin!(operation);
-        let (_, Json(result)) = tokio::select! {
+        let result = tokio::select! {
             result = &mut operation => result,
             () = sender.closed() => {
                 // Cancelling an exclusive foreground request must reach its engine job.
@@ -350,26 +350,14 @@ async fn execute_command(
         DaemonCommand::Callees(request) => {
             execute_relationships(&state, Direction::Out, request, DaemonReply::Callees).await
         }
-        DaemonCommand::Index(request) => match state.runtimes.submit_index(request, true).await {
-            Ok(submitted) if submitted.job.state == JobState::Succeeded => {
-                submitted.result.map_or_else(
-                    || internal_failure("successful daemon index job had no result"),
-                    |reply| ExecutionResult::Success(DaemonReply::Index(Box::new(reply))),
-                )
-            }
-            Ok(submitted) => ExecutionResult::Failure(submitted.job.error.map_or_else(
-                || {
-                    error_reply(zg_engine::EngineError::internal(
-                        "daemon index job ended without an error",
-                    ))
-                },
-                |error| ErrorReply {
-                    report: error.report,
-                    retryable: error.retryable,
-                },
-            )),
-            Err(error) => engine_execution(Err(error.into_engine_error())),
-        },
+        DaemonCommand::Index(mut request) => {
+            // HTTP bodies cannot carry in-process cancellation tokens. Tie this
+            // wait to request disposal and daemon shutdown, as streaming index does.
+            let signal = state.shutdown.child_token();
+            let _guard = signal.clone().drop_guard();
+            request.signal = Some(signal);
+            execute_index(&state, request).await
+        }
         DaemonCommand::DropIndex(request) => engine_execution(
             state
                 .runtimes
@@ -387,6 +375,32 @@ async fn execute_command(
         ),
     };
     (StatusCode::OK, Json(result))
+}
+
+async fn execute_index(
+    state: &ControlState,
+    request: zg_engine::api::index::IndexOptions,
+) -> ExecutionResult {
+    match state.runtimes.submit_index(request, true).await {
+        Ok(submitted) if submitted.job.state == JobState::Succeeded => {
+            submitted.result.map_or_else(
+                || internal_failure("successful daemon index job had no result"),
+                |reply| ExecutionResult::Success(DaemonReply::Index(Box::new(reply))),
+            )
+        }
+        Ok(submitted) => ExecutionResult::Failure(submitted.job.error.map_or_else(
+            || {
+                error_reply(zg_engine::EngineError::internal(
+                    "daemon index job ended without an error",
+                ))
+            },
+            |error| ErrorReply {
+                report: error.report,
+                retryable: error.retryable,
+            },
+        )),
+        Err(error) => engine_execution(Err(error.into_engine_error())),
+    }
 }
 
 fn engine_execution(result: Result<DaemonReply, zg_engine::EngineError>) -> ExecutionResult {

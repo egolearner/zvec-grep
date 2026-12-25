@@ -155,10 +155,20 @@ pub(super) struct TimedScan {
     pub elapsed: Duration,
 }
 
+#[cfg(test)]
 pub(super) async fn index_workspace_with_snapshot(
     context: &IndexingContext<'_>,
     snapshot: Option<TimedScan>,
 ) -> Result<IndexResult, EngineError> {
+    index_workspace_with_snapshot_and_files_digest(context, snapshot)
+        .await
+        .map(|(result, _)| result)
+}
+
+pub(super) async fn index_workspace_with_snapshot_and_files_digest(
+    context: &IndexingContext<'_>,
+    snapshot: Option<TimedScan>,
+) -> Result<(IndexResult, Option<String>), EngineError> {
     validate_context(context)?;
     let mut operation = IndexOperationState {
         extraction: context.extractor.start_operation(),
@@ -253,7 +263,10 @@ pub(super) async fn index_workspace_with_snapshot(
             embedding: None,
         },
     );
-    Ok(result)
+    let unchanged_files_digest = (passes.len() == 1)
+        .then(|| passes[0].unchanged_files_digest.clone())
+        .flatten();
+    Ok((result, unchanged_files_digest))
 }
 
 pub(crate) async fn get_workspace_index_status(
@@ -359,6 +372,7 @@ struct IndexPassResult {
     stats: IndexWriteStats,
     skipped: Vec<SkippedFile>,
     skipped_counts: std::collections::BTreeMap<String, usize>,
+    unchanged_files_digest: Option<String>,
 }
 
 #[derive(Default)]
@@ -517,6 +531,7 @@ async fn run_index_pass(
 
     let mut stats =
         index_candidates(context, operation, &control, &mut diff, progress_base).await?;
+    let unchanged_files_digest = unchanged_files_watermark(context, &diff, &all_stored)?;
     // Preparation-time skips join the samples the scan already collected:
     // both describe paths that hold no indexable text.
     skipped.append(&mut stats.skipped);
@@ -530,7 +545,26 @@ async fn run_index_pass(
         stats,
         skipped,
         skipped_counts,
+        unchanged_files_digest,
     })
+}
+
+/// Computes the canonical file-store watermark only when graph resolution is
+/// enabled and no content or deletion mutations remain (mtime-only snapshot
+/// refreshes preserve id, path, status, entity count, and content hash).
+fn unchanged_files_watermark(
+    context: &IndexingContext<'_>,
+    diff: &DiffPlan,
+    all_stored: &[FileRecord],
+) -> Result<Option<String>, EngineError> {
+    if context.storage.graph_enabled() && diff.pending_count() == 0 && diff.deleted.is_empty() {
+        Ok(Some(crate::storage::files_watermark_digest(
+            all_stored,
+            context.signal.as_ref(),
+        )?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn delete_stale_files(
@@ -3099,6 +3133,7 @@ mod tests {
             },
             skipped: Vec::new(),
             skipped_counts: std::collections::BTreeMap::default(),
+            unchanged_files_digest: None,
         };
         let retry = IndexPassResult {
             files_scanned: 1,
@@ -3109,6 +3144,7 @@ mod tests {
                 SkippedFileReason::Binary,
             )],
             skipped_counts: [("binary".to_owned(), 1)].into_iter().collect(),
+            unchanged_files_digest: None,
         };
 
         let result =
@@ -3142,6 +3178,7 @@ mod tests {
                 skipped_counts: [(skip_reason_key(reason).to_owned(), count)]
                     .into_iter()
                     .collect(),
+                unchanged_files_digest: None,
             };
         let passes = vec![
             pass(

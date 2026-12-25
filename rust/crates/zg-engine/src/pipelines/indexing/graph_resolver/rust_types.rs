@@ -9,7 +9,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::domain::EntityId;
 
-use super::{IndexStore, ResolutionSnapshot, RuleCaches, is_type_scope};
+use super::{ConfigDependencies, IndexStore, ResolutionSnapshot, RuleCaches, is_type_scope};
 
 #[derive(Default)]
 pub(super) struct TypeCache {
@@ -17,6 +17,17 @@ pub(super) struct TypeCache {
     imports: HashMap<u32, Arc<Imports>>,
     modules: HashMap<u32, Module>,
     crate_directories: HashMap<String, Option<String>>,
+}
+
+impl TypeCache {
+    /// Clears graph-derived type/import caches between convergence passes while
+    /// retaining `crate_directories` so `Cargo.toml` discovery stays consistent
+    /// with `config_deps`.
+    pub(super) fn reset_for_next_pass(&mut self) {
+        self.identities.clear();
+        self.imports.clear();
+        self.modules.clear();
+    }
 }
 
 #[derive(Default)]
@@ -84,6 +95,7 @@ fn identity_inner(
                 source,
                 caches.source_root.as_deref(),
                 &mut caches.rust_types.crate_directories,
+                &mut caches.config_deps,
             )
         })
         .clone();
@@ -329,9 +341,10 @@ impl Module {
         file: &str,
         root: Option<&Path>,
         directories: &mut HashMap<String, Option<String>>,
+        config_deps: &mut ConfigDependencies,
     ) -> Self {
         let parent = super::importing_dir(file);
-        let crate_directory = nearest_crate(parent, root, directories);
+        let crate_directory = nearest_crate(parent, root, directories, config_deps);
         let inferred = file
             .rsplit_once("/src/")
             .map(|(prefix, _)| format!("{prefix}/src"));
@@ -420,6 +433,7 @@ fn nearest_crate(
     directory: &str,
     root: Option<&Path>,
     cache: &mut HashMap<String, Option<String>>,
+    config_deps: &mut ConfigDependencies,
 ) -> Option<String> {
     let root = root?;
     let mut current = directory;
@@ -429,8 +443,17 @@ fn nearest_crate(
             break found.clone();
         }
         visited.push(current.to_owned());
-        if root.join(current).join("Cargo.toml").is_file() {
-            break Some(current.to_owned());
+        let relative = slash_join(current, "Cargo.toml");
+        match std::fs::metadata(root.join(&relative)) {
+            Ok(metadata) if metadata.is_file() => {
+                config_deps.record_exists(&relative);
+                break Some(current.to_owned());
+            }
+            Ok(_) => config_deps.record_missing(&relative),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                config_deps.record_missing(&relative);
+            }
+            Err(_) => config_deps.record_io_error(),
         }
         if current.is_empty() {
             break None;
