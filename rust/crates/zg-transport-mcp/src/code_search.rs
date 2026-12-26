@@ -546,62 +546,35 @@ pub(crate) async fn execute(
                 }
                 format_definition_header(&mut header, &prod_matches);
                 if input.include_graph {
-                    let has_function = prod_matches
-                        .iter()
-                        .any(|m| m.symbol_kind.as_deref() == Some("function"));
-                    let has_type = prod_matches.iter().any(|m| {
+                    let is_graph_target = prod_matches.iter().any(|m| {
                         matches!(
                             m.symbol_kind.as_deref(),
-                            Some("class" | "interface" | "enum")
+                            Some("function" | "class" | "interface" | "enum")
                         )
                     });
-                    if has_function {
-                        let caller_req = RelationshipOptions {
+                    if is_graph_target {
+                        // Query all incoming edge kinds (Calls including class constructors,
+                        // Implements/Extends, Imports, Declares) so OOP types and C++/Java
+                        // declarations do not lose high-signal graph context.
+                        let rel_req = RelationshipOptions {
                             root: Some(root.clone()),
                             symbol: sym.clone(),
                             globs: translated.glob_rules.clone(),
-                            kinds: Some(vec![GraphEdgeKind::Calls]),
+                            kinds: None,
                             limit: Some(CALLER_CANDIDATE_LIMIT),
                             ..RelationshipOptions::default()
                         };
-                        let caller_res = request::run(&context, |_, signal| {
-                            let mut req = caller_req.clone();
+                        let rel_res = request::run(&context, |_, signal| {
+                            let mut req = rel_req.clone();
                             req.signal = Some(signal);
                             let eng = Arc::clone(engine);
                             let ops = Arc::clone(index_ops);
                             async move { ops.relationships(&eng, Direction::In, req).await }
                         })
                         .await;
-                        if let Ok(rel_result) = caller_res {
+                        if let Ok(rel_result) = rel_res {
                             format_relationships_header(
                                 &mut header,
-                                "[Resolved Production Callers (call graph)]",
-                                &rel_result,
-                                prioritize_prod,
-                                &mut boosted_files,
-                            );
-                        }
-                    } else if has_type {
-                        let sub_req = RelationshipOptions {
-                            root: Some(root.clone()),
-                            symbol: sym.clone(),
-                            globs: translated.glob_rules.clone(),
-                            kinds: Some(vec![GraphEdgeKind::Implements, GraphEdgeKind::Extends]),
-                            limit: Some(CALLER_CANDIDATE_LIMIT),
-                            ..RelationshipOptions::default()
-                        };
-                        let sub_res = request::run(&context, |_, signal| {
-                            let mut req = sub_req.clone();
-                            req.signal = Some(signal);
-                            let eng = Arc::clone(engine);
-                            let ops = Arc::clone(index_ops);
-                            async move { ops.relationships(&eng, Direction::In, req).await }
-                        })
-                        .await;
-                        if let Ok(rel_result) = sub_res {
-                            format_relationships_header(
-                                &mut header,
-                                "[Resolved Implementors / Subtypes (graph)]",
                                 &rel_result,
                                 prioritize_prod,
                                 &mut boosted_files,
@@ -845,17 +818,31 @@ fn format_definition_header(out: &mut String, selected: &[&DefinitionMatch]) {
     }
 }
 
+fn edge_kind_label(kind: GraphEdgeKind) -> &'static str {
+    match kind {
+        GraphEdgeKind::Calls => "",
+        GraphEdgeKind::Implements => " [implements]",
+        GraphEdgeKind::Extends => " [extends]",
+        GraphEdgeKind::Imports => " [imports]",
+        GraphEdgeKind::Declares => " [declares]",
+        GraphEdgeKind::Contains => " [contains]",
+    }
+}
+
 fn format_relationships_header(
     out: &mut String,
-    title: &str,
     result: &zg_engine::api::relationships::RelationshipResult,
     prioritize_prod: bool,
     boosted_files: &mut HashSet<PathBuf>,
 ) {
-    let mut named_entries = Vec::new();
-    let mut file_level_entries = Vec::new();
-    let mut seen_named: HashSet<(String, PathBuf)> = HashSet::new();
-    let mut seen_file_level: HashSet<PathBuf> = HashSet::new();
+    // Tier incoming edges so primary behavioral edges (Calls / Implements / Extends) rank
+    // ahead of structural edges (Imports / Declares / Contains) and named symbols rank ahead
+    // of file-level sites, without dropping secondary edges when primary ones are absent.
+    let mut primary_named: Vec<(GraphEdgeKind, PathBuf, String)> = Vec::new();
+    let mut secondary_named: Vec<(GraphEdgeKind, PathBuf, String)> = Vec::new();
+    let mut file_level: Vec<(GraphEdgeKind, PathBuf, String)> = Vec::new();
+    let mut seen_named: HashSet<(String, PathBuf, GraphEdgeKind)> = HashSet::new();
+    let mut seen_file_level: HashSet<(PathBuf, GraphEdgeKind)> = HashSet::new();
 
     for matched in result.matches.iter().take(2) {
         for edge in &matched.edges {
@@ -868,18 +855,18 @@ fn format_relationships_header(
                 .as_ref()
                 .map_or("(file-level)", |s| s.name.as_str());
             if is_named {
-                if !seen_named.insert((caller_name.to_owned(), edge.file_path.clone())) {
+                if !seen_named.insert((caller_name.to_owned(), edge.file_path.clone(), edge.kind)) {
                     continue;
                 }
-            } else if !seen_file_level.insert(edge.file_path.clone()) {
+            } else if !seen_file_level.insert((edge.file_path.clone(), edge.kind)) {
                 continue;
             }
-            boosted_files.insert(edge.file_path.clone());
             let loc = match edge.line {
                 Some(line) => format!("{}:{}", edge.file_path.display(), line),
                 None => edge.file_path.display().to_string(),
             };
-            let mut entry = format!("  {caller_name}  {loc}\n");
+            let kind_tag = edge_kind_label(edge.kind);
+            let mut entry = format!("  {caller_name}{kind_tag}  {loc}\n");
             if let Some(snippet) = &edge.snippet {
                 let target_prefix = edge.line.map(|l| format!("{l} | "));
                 let chosen = target_prefix
@@ -890,31 +877,44 @@ fn format_relationships_header(
                     entry.push_str(&format!("    {}\n", sanitize_line(line)));
                 }
             }
-            if is_named {
-                named_entries.push(entry);
+            let item = (edge.kind, edge.file_path.clone(), entry);
+            if !is_named {
+                file_level.push(item);
+            } else if matches!(
+                edge.kind,
+                GraphEdgeKind::Calls | GraphEdgeKind::Implements | GraphEdgeKind::Extends
+            ) {
+                primary_named.push(item);
             } else {
-                file_level_entries.push(entry);
+                secondary_named.push(item);
             }
-            if named_entries.len() >= MAX_CALLERS_IN_HEADER {
+            if primary_named.len() >= MAX_CALLERS_IN_HEADER {
                 break;
             }
         }
-        if named_entries.len() >= MAX_CALLERS_IN_HEADER {
+        if primary_named.len() >= MAX_CALLERS_IN_HEADER {
             break;
         }
     }
 
-    // Prefer named callers/implementors; fall back to deduplicated file-level sites only when needed.
-    let chosen: Vec<String> = named_entries
+    let chosen: Vec<(GraphEdgeKind, PathBuf, String)> = primary_named
         .into_iter()
-        .chain(file_level_entries)
+        .chain(secondary_named)
+        .chain(file_level)
         .take(MAX_CALLERS_IN_HEADER)
         .collect();
     if !chosen.is_empty() {
+        let all_calls = chosen.iter().all(|(k, _, _)| *k == GraphEdgeKind::Calls);
+        let title = if all_calls {
+            "[Resolved Production Callers (call graph)]"
+        } else {
+            "[Resolved Production Callers / References (graph)]"
+        };
         out.push_str(title);
         out.push('\n');
-        for l in chosen {
-            out.push_str(&l);
+        for (_, fp, line) in chosen {
+            boosted_files.insert(fp);
+            out.push_str(&line);
         }
     }
 }
@@ -1219,5 +1219,62 @@ mod tests {
             ..field
         };
         assert!(is_high_signal_definition(&func, "buildApiHandler", 25));
+    }
+
+    #[test]
+    fn formats_all_incoming_edge_kinds_with_priority_and_labels() {
+        use zg_engine::api::relationships::{
+            RelationshipEdge, RelationshipResult, SymbolRelationships,
+        };
+        let make_edge = |kind: GraphEdgeKind, name: Option<&str>, file: &str, line: usize| {
+            RelationshipEdge {
+                kind,
+                direction: Direction::In,
+                file_path: PathBuf::from(file),
+                symbol: name.map(|n| SymbolDefinition {
+                    name: n.into(),
+                    file_path: PathBuf::from(file),
+                    start_line: line,
+                    end_line: line,
+                }),
+                line: Some(line),
+                column: None,
+                snippet: None,
+            }
+        };
+        let result = RelationshipResult {
+            matches: vec![SymbolRelationships {
+                symbol: SymbolDefinition {
+                    name: "TableExpressionModifiers".into(),
+                    file_path: PathBuf::from("src/Table.h"),
+                    start_line: 10,
+                    end_line: 20,
+                },
+                truncated: false,
+                edges: vec![
+                    make_edge(GraphEdgeKind::Imports, None, "src/imp.cpp", 1),
+                    make_edge(GraphEdgeKind::Declares, Some("DB::Table"), "src/Table.h", 10),
+                    make_edge(GraphEdgeKind::Calls, Some("buildJoinTree"), "src/Join.cpp", 87),
+                    make_edge(GraphEdgeKind::Calls, Some("buildJoinTree"), "src/Join.cpp", 99),
+                    make_edge(GraphEdgeKind::Implements, Some("CustomMod"), "src/Custom.cpp", 5),
+                ],
+                possible_call_sites: vec![],
+            }],
+            suggestions: vec![],
+        };
+        let mut out = String::new();
+        let mut boosted = HashSet::new();
+        format_relationships_header(&mut out, &result, true, &mut boosted);
+        assert!(out.starts_with("[Resolved Production Callers / References (graph)]\n"));
+        // Primary behavioral edges rank ahead of Declares and file-level Imports.
+        let pos_call = out.find("buildJoinTree  src/Join.cpp:87").unwrap();
+        let pos_impl = out.find("CustomMod [implements]  src/Custom.cpp:5").unwrap();
+        let pos_decl = out.find("DB::Table [declares]  src/Table.h:10").unwrap();
+        let pos_imp = out.find("(file-level) [imports]  src/imp.cpp:1").unwrap();
+        assert!(pos_call < pos_decl && pos_impl < pos_decl && pos_decl < pos_imp);
+        // Duplicate call site in the same function/file is deduplicated.
+        assert!(!out.contains("src/Join.cpp:99"));
+        assert!(boosted.contains(&PathBuf::from("src/Join.cpp")));
+        assert!(boosted.contains(&PathBuf::from("src/Table.h")));
     }
 }
