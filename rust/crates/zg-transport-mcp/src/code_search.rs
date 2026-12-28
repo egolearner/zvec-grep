@@ -37,6 +37,9 @@ const DEFAULT_MAX_MATCHES: usize = 100;
 const HARD_MAX_MATCHES: usize = 120;
 const MAX_RG_CANDIDATES: usize = 600;
 const HYBRID_RECALL_LIMIT: usize = 60;
+const SPARSE_EXACT_GAPFILL_MAX_FILES: usize = 8;
+const GAPFILL_RG_LIMIT: usize = 120;
+const GAPFILL_BROAD_FILE_THRESHOLD: usize = 20;
 const MAX_OUTPUT_BYTES: usize = 14_000;
 const MAX_DEF_SNIPPET_LINES: usize = 14;
 const MAX_DEF_HEADER_BYTES: usize = 1_600;
@@ -88,6 +91,8 @@ pub(crate) struct TranslatedPatterns {
     pub(crate) glob_rules: Vec<GlobRule>,
     /// True when explicit positive literal file/dir paths were provided and NONE exist on disk.
     pub(crate) all_literal_paths_missing: bool,
+    /// True when all positive file_patterns are explicit file paths and at least one exists on disk.
+    pub(crate) has_explicit_file_targets: bool,
 }
 
 /// Normalizes git pathspec directory wildcards (`*/foo`, `a/*/b`) to recursive globs (`**/foo`, `a/**/b`)
@@ -215,7 +220,9 @@ pub(crate) fn translate_file_patterns(root: &Path, patterns: &[String]) -> Trans
     let mut glob_rules = Vec::new();
     let mut literal_positive_count = 0usize;
     let mut literal_existing_count = 0usize;
+    let mut literal_existing_file_count = 0usize;
     let mut has_positive_glob = false;
+    let mut has_positive_dir = false;
 
     for raw in patterns {
         let p = raw.trim().replace('\\', "/");
@@ -264,6 +271,7 @@ pub(crate) fn translate_file_patterns(root: &Path, patterns: &[String]) -> Trans
             let trimmed = clean.trim_end_matches('/');
             if !trimmed.is_empty() {
                 literal_positive_count += 1;
+                has_positive_dir = true;
                 if root.join(trimmed).exists() {
                     literal_existing_count += 1;
                 }
@@ -278,10 +286,14 @@ pub(crate) fn translate_file_patterns(root: &Path, patterns: &[String]) -> Trans
                 literal_existing_count += 1;
             }
             if full.is_dir() {
+                has_positive_dir = true;
                 let pat = format!("{clean}/**");
                 rg_globs.push(pat.clone());
                 glob_rules.push(GlobRule::from(pat));
             } else {
+                if full.is_file() {
+                    literal_existing_file_count += 1;
+                }
                 rg_globs.push(clean.to_owned());
                 glob_rules.push(GlobRule::from(clean.to_owned()));
                 // If the path does not exist on disk yet, also allow directory form in glob rules.
@@ -296,11 +308,14 @@ pub(crate) fn translate_file_patterns(root: &Path, patterns: &[String]) -> Trans
 
     let all_literal_paths_missing =
         !has_positive_glob && literal_positive_count > 0 && literal_existing_count == 0;
+    let has_explicit_file_targets =
+        !has_positive_glob && !has_positive_dir && literal_existing_file_count > 0;
 
     TranslatedPatterns {
         rg_globs,
         glob_rules,
         all_literal_paths_missing,
+        has_explicit_file_targets,
     }
 }
 
@@ -768,13 +783,18 @@ pub(crate) async fn execute(
     };
 
     // Partition indexed recall items into exact line matches (Tier A) vs non-exact FTS/Vector
-    // semantic/near matches (Tier B).
+    // semantic/near matches (Tier B), while tracking every file's best FTS+Vector rank.
     let query_lower = query.to_ascii_lowercase();
     let mut exact_files: BTreeMap<PathBuf, ExactFileHits> = BTreeMap::new();
     let mut approx_items: Vec<&ContextItem> = Vec::new();
     let mut fts_files: HashSet<&Path> = HashSet::new();
+    let mut hybrid_file_rank: HashMap<PathBuf, usize> = HashMap::new();
 
     for item in &hybrid_reply.items {
+        hybrid_file_rank
+            .entry(item.relative_path.clone())
+            .and_modify(|r| *r = (*r).min(item.rank))
+            .or_insert(item.rank);
         if matches!(item.matched_by, MatchedBy::Fts | MatchedBy::FtsAndVector) {
             fts_files.insert(item.relative_path.as_path());
         }
@@ -856,6 +876,37 @@ pub(crate) async fn execute(
         signal_file_count,
     )
     .await;
+
+    // Stage 1b: Targeted exact-completeness gap-fill for cases an entity-level Top-K index
+    // cannot exhaustively guarantee (files > 1 MB, dotfiles, preamble `#include`/`import`/`export`,
+    // infix substrings like `JSImportDeclaration`, explicit target files, or sparse <=8 file hits).
+    // Preserves FTS+Vector file ranking and never bloats broad (>20 file) queries.
+    if should_run_exact_gapfill(
+        exact_files.len(),
+        translated.has_explicit_file_targets,
+        translated.all_literal_paths_missing,
+    ) && let Ok(rg_reply) = run_rg(
+        engine,
+        &context,
+        &root,
+        &query,
+        input.case_sensitive,
+        false,
+        translated.rg_globs.clone(),
+        GAPFILL_RG_LIMIT,
+    )
+    .await
+        && !rg_reply.items.is_empty()
+    {
+        merge_rg_gapfill(
+            &mut exact_files,
+            &rg_reply.items,
+            &query,
+            &hybrid_file_rank,
+            &boosted_files,
+            translated.has_explicit_file_targets,
+        );
+    }
 
     // Stage 3A: Tier A exact hits from FTS+Vector initial recall — rank with post2 priority +
     // zg hybrid rank, enrich AST labels, and optionally append compact FTS+Vector supplement.
@@ -1045,6 +1096,63 @@ struct ExactFileHits {
     best_rank: usize,
     has_exact_case: bool,
     lines: BTreeMap<usize, ExactLineHit>,
+}
+
+fn should_run_exact_gapfill(
+    exact_file_count: usize,
+    has_explicit_file_targets: bool,
+    all_literal_paths_missing: bool,
+) -> bool {
+    !all_literal_paths_missing
+        && (exact_file_count == 0
+            || has_explicit_file_targets
+            || exact_file_count <= SPARSE_EXACT_GAPFILL_MAX_FILES)
+}
+
+/// Merges exact literal hits from ripgrep into the FTS+Vector Tier-A exact map while preserving
+/// FTS+Vector file ranks and AST `CodeMetadata` labels. When Tier-A already matched and ripgrep
+/// finds a broad (>20 file) workspace match, only missing lines in already-recalled files or
+/// definition/caller `boosted_files` are added so broad queries stay compact and hybrid-ranked.
+fn merge_rg_gapfill(
+    exact_files: &mut BTreeMap<PathBuf, ExactFileHits>,
+    rg_items: &[ContextItem],
+    query: &str,
+    hybrid_file_rank: &HashMap<PathBuf, usize>,
+    boosted_files: &HashSet<PathBuf>,
+    has_explicit_file_targets: bool,
+) {
+    let rg_file_count = rg_items
+        .iter()
+        .map(|i| &i.relative_path)
+        .collect::<HashSet<_>>()
+        .len();
+    let merge_all = exact_files.is_empty()
+        || has_explicit_file_targets
+        || rg_file_count <= GAPFILL_BROAD_FILE_THRESHOLD;
+
+    for item in rg_items {
+        let already_present = exact_files.contains_key(&item.relative_path);
+        if !merge_all && !already_present && !boosted_files.contains(&item.relative_path) {
+            continue;
+        }
+        let (line_no, _) = item_line_span(item);
+        let exact_case = item.content.contains(query);
+        let entry = exact_files
+            .entry(item.relative_path.clone())
+            .or_insert_with(|| ExactFileHits {
+                best_rank: hybrid_file_rank
+                    .get(&item.relative_path)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                has_exact_case: false,
+                lines: BTreeMap::new(),
+            });
+        entry.has_exact_case |= exact_case;
+        entry.lines.entry(line_no).or_insert_with(|| ExactLineHit {
+            content: item.content.clone(),
+            enclosing_symbol: None,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2517,5 +2625,113 @@ mod tests {
         assert!(!out.contains("src/Join.cpp:99"));
         assert!(boosted.contains(&PathBuf::from("src/Join.cpp")));
         assert!(boosted.contains(&PathBuf::from("src/Table.h")));
+    }
+
+    #[test]
+    fn detects_explicit_file_targets_and_merges_gapfill_preserving_hybrid_rank() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("src")).expect("mkdir");
+        std::fs::write(dir.path().join("src/a.cpp"), "").expect("write");
+
+        let explicit = translate_file_patterns(dir.path(), &["src/a.cpp".into()]);
+        assert!(explicit.has_explicit_file_targets);
+        assert!(!explicit.all_literal_paths_missing);
+
+        let dir_only = translate_file_patterns(dir.path(), &["src/".into()]);
+        assert!(!dir_only.has_explicit_file_targets);
+
+        let glob_only = translate_file_patterns(dir.path(), &["src/*.cpp".into()]);
+        assert!(!glob_only.has_explicit_file_targets);
+
+        assert!(should_run_exact_gapfill(0, false, false));
+        assert!(should_run_exact_gapfill(5, false, false));
+        assert!(!should_run_exact_gapfill(12, false, false));
+        assert!(should_run_exact_gapfill(12, true, false));
+        assert!(!should_run_exact_gapfill(0, false, true));
+
+        // Merge preserves FTS+Vector rank and existing AST label while filling missing files.
+        let mut exact_files: BTreeMap<PathBuf, ExactFileHits> = BTreeMap::new();
+        let mut existing_lines = BTreeMap::new();
+        existing_lines.insert(
+            10,
+            ExactLineHit {
+                content: "void balloonArrow() {}".into(),
+                enclosing_symbol: Some((5, "TechDraw::balloonArrow".into())),
+            },
+        );
+        exact_files.insert(
+            PathBuf::from("src/a.cpp"),
+            ExactFileHits {
+                best_rank: 2,
+                has_exact_case: true,
+                lines: existing_lines,
+            },
+        );
+        let mut hybrid_rank = HashMap::new();
+        hybrid_rank.insert(PathBuf::from("src/Preferences.h"), 7);
+        let boosted: HashSet<PathBuf> = [PathBuf::from("src/Preferences.h")].into_iter().collect();
+
+        let rg_items = vec![
+            make_context_item(
+                "src/a.cpp",
+                10,
+                10,
+                "void balloonArrow() {}",
+                None,
+                None,
+                MatchedBy::Lexical,
+                1,
+            ),
+            make_context_item(
+                "src/Preferences.h",
+                42,
+                42,
+                "static int balloonArrow();",
+                None,
+                None,
+                MatchedBy::Lexical,
+                2,
+            ),
+            make_context_item(
+                "src/unindexed.cpp",
+                8,
+                8,
+                "int x = balloonArrow();",
+                None,
+                None,
+                MatchedBy::Lexical,
+                3,
+            ),
+        ];
+        merge_rg_gapfill(
+            &mut exact_files,
+            &rg_items,
+            "balloonArrow",
+            &hybrid_rank,
+            &boosted,
+            false,
+        );
+        // Existing line retains AST metadata label and rank 2.
+        assert_eq!(exact_files[&PathBuf::from("src/a.cpp")].best_rank, 2);
+        assert_eq!(
+            exact_files[&PathBuf::from("src/a.cpp")].lines[&10]
+                .enclosing_symbol
+                .as_ref()
+                .map(|(_, s)| s.as_str()),
+            Some("TechDraw::balloonArrow")
+        );
+        // Missing Preferences.h rescued with its FTS+Vector rank (7).
+        assert_eq!(
+            exact_files[&PathBuf::from("src/Preferences.h")].best_rank,
+            7
+        );
+        assert!(exact_files[&PathBuf::from("src/Preferences.h")]
+            .lines
+            .contains_key(&42));
+        // Unindexed file rescued with usize::MAX rank (sorted after hybrid-ranked files).
+        assert_eq!(
+            exact_files[&PathBuf::from("src/unindexed.cpp")].best_rank,
+            usize::MAX
+        );
     }
 }
